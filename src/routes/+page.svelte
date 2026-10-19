@@ -13,6 +13,7 @@
 	import Pipeline from '$lib/components/Pipeline.svelte';
 	import StepPanel from '$lib/components/StepPanel.svelte';
 	import PlayerBar from '$lib/components/Player.svelte';
+	import TopNav from '$lib/components/TopNav.svelte';
 
 	/**
 	 * **代表模型**：注意力与 FFN 都按层定下来，所以 UI 上不是"自由组合插件"，
@@ -172,7 +173,10 @@
 			<h1>LLM<span>Visualizer</span></h1>
 			<p>可插拔地拆解大模型的注意力与 MoE 内部机制</p>
 		</div>
-		<div class="badge">教学缩放版 · 随机权重</div>
+		<div class="hdr-right">
+			<TopNav active="model" />
+			<div class="badge">教学缩放版 · 随机权重</div>
+		</div>
 	</header>
 
 	<section class="controls">
@@ -291,6 +295,7 @@
 			维度按 {demo.model.name} 的结构等比缩小；权重为固定 seed
 			的随机值——本页讲的是<b>机制</b>，不是知识。
 		</div>
+		<p class="lic"><a href={base + '/kernel/'}>内核机制：FlashAttention 怎么分块执行 →</a></p>
 		<p class="lic"><a href={base + '/licenses/'}>第三方许可 →</a></p>
 	</aside>
 
@@ -343,6 +348,13 @@
 		margin: 0.2rem 0 0;
 		font-size: 0.8rem;
 		color: #64748b;
+	}
+	.hdr-right {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		flex-wrap: wrap;
+		justify-content: flex-end;
 	}
 	.badge {
 		font-size: 0.68rem;

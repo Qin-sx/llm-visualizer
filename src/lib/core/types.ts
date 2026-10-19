@@ -512,6 +512,18 @@ export interface TransformView extends TensorViewBase {
 	hideInput?: boolean;
 	/** 输出矩阵 */
 	output: MatRef;
+	/**
+	 * 可选：输入矩阵右侧的列向量（如 m̃ = 每行最大值）。
+	 *
+	 * 列向量只有 1 列，贴在输入矩阵右侧最省空间；如果以后是整矩阵，
+	 * 应改用上方参考条（`topRef`）而不是把输入块撑宽。
+	 */
+	sideRef?: {
+		name: string;
+		shape: [number, number];
+		data: (number | null)[][];
+		label?: string;
+	};
 	/** 运算名，如 'softmax' */
 	op: string;
 	/**
@@ -801,7 +813,7 @@ export interface Step {
 	kind: PrimitiveKind;
 	/** 解说文案 */
 	label: string;
-	/** KaTeX 公式 */
+	/** 公式 */
 	formula?: string;
 	/**
 	 * 时间轴上的停留时长**不在这里写**——它由本步的动画工作量算出来
@@ -958,7 +970,7 @@ export interface SemanticsSpec<TTrace extends SlotTrace = SlotTrace> {
 	name: string;
 	/** 一句话说明 */
 	desc: string;
-	/** KaTeX 公式 */
+	/** 公式 */
 	formula?: string;
 	defaultDepth: Depth;
 	maxDepth: Depth;

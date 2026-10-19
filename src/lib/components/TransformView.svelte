@@ -115,7 +115,13 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	const thenRow = $derived(view.then?.result.data?.[currentRow] ?? []);
 
 	const fmt = (v: number | null | undefined) =>
-		v === null || v === undefined ? '—' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
+		v === null || v === undefined
+			? '—'
+			: !Number.isFinite(v)
+				? '∅'
+				: Math.abs(v) >= 100
+					? v.toFixed(0)
+					: v.toFixed(2);
 
 	/** 掩码段复用 MaskView（bare：不画它自己的表头/计数/图例，这里已经画了） */
 	const maskView = $derived<MaskView | null>(
@@ -201,7 +207,17 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 					<!-- 掩码块也要走同样的"注解在上面"结构：少了这两行，它的矩阵会比旁边的
 					     块高两行，对不齐 -->
 					{@render anno(view.input)}
-					<MaskGrid bare view={maskView} progress={maskP} {compact} {cellSize} />
+					<div class="grid-row">
+						<MaskGrid bare view={maskView} progress={maskP} {compact} {cellSize} />
+						{#if view.sideRef}
+							<div class="side-ref" title={view.sideRef.label ?? ''}>
+								<MatrixGrid data={view.sideRef.data} {cellSize} highlightRow={currentRow} />
+								<div class="sr-label">
+									{view.sideRef.name} <span>[{view.sideRef.shape.join(' × ')}]</span>
+								</div>
+							</div>
+						{/if}
+					</div>
 				<div class="prog">
 					{#if maskP < 1}
 						{#if view.preMaskParts?.length}
@@ -221,12 +237,22 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 				</div>
 				{:else}
 					{@render anno(view.input)}
-					<MatrixGrid
-						data={view.input.data ?? []}
-						{cellSize}
-						highlightRow={currentRow}
-						highlightCols={view.highlightCols}
-					/>
+					<div class="grid-row">
+						<MatrixGrid
+							data={view.input.data ?? []}
+							{cellSize}
+							highlightRow={currentRow}
+							highlightCols={view.highlightCols}
+						/>
+						{#if view.sideRef}
+							<div class="side-ref" title={view.sideRef.label ?? ''}>
+								<MatrixGrid data={view.sideRef.data} {cellSize} highlightRow={currentRow} />
+								<div class="sr-label">
+									{view.sideRef.name} <span>[{view.sideRef.shape.join(' × ')}]</span>
+								</div>
+							</div>
+						{/if}
+					</div>
 				{/if}
 			</div>
 
@@ -470,6 +496,22 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	}
 	.row.with-b.has-tail .side.tail-final {
 		grid-area: 2 / 6;
+	}
+	.grid-row {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.35rem;
+	}
+	.side-ref {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.15rem;
+	}
+	.sr-label {
+		font-size: 0.6rem;
+		color: #64748b;
+		white-space: nowrap;
 	}
 	.side {
 		display: flex;

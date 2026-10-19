@@ -9,6 +9,15 @@
 import '../src/lib/slots';
 import '../src/lib/flows';
 import { buildLlmFlow, type LlmFlowResult } from '../src/lib/flows/llm';
+import { computeFlash } from '../src/lib/kernels/flash';
+import {
+	buildFlashProgram,
+	cursorAt,
+	createProgramPlayer,
+	flashIoFa1,
+	FLASH_SCHEDULES,
+	type FlashCursor
+} from '../src/lib/kernels/program';
 import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin } from '../src/lib/core/registry';
 import { matRefsOf } from '../src/lib/core/overview';
 import { CONFIG, REAL_R1, REAL_V4_1, REAL_V4_FLASH, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
@@ -1071,7 +1080,7 @@ console.log('\n[分段时长的结构]');
 console.log('\n[播放器单步]');
 {
 	// 底部的 ⏪ / ⏩ 必须能一路走到底。
-	// GSAP 内部用 `progress = time / duration` 存进度、渲染时再乘回来，一来一回掉精度——
+	// 播放器内部用 `progress = time / duration` 存进度、渲染时再乘回来，一来一回掉精度——
 	// `tl.time(x)` 之后再读可能得到比 `x` 小一丁点的值，"刚好落在段边界上"的时刻
 	// 就被判成还在上一段里，next() 再也翻不过去。边界比较上留了 1µs 容差（见 timeline.ts）。
 	const seen: number[] = [];
@@ -1484,7 +1493,7 @@ let mlaDemoRef: LlmFlowResult | null = null;
 	);
 
 	console.log('    数值：');
-	// KV 上投影：一次矩阵乘同时得到 k_nope 和 v（权重按本仓库约定存成 [in × out]）
+	// KV 上投影：一次矩阵乘同时得到 k_nope 和 v（权重按本项目约定存成 [in × out]）
 	let kvErr = 0;
 	for (let i = 0; i < S; i++)
 		for (let c = 0; c < H * (dn + dv); c++) {
@@ -1545,7 +1554,7 @@ let mlaDemoRef: LlmFlowResult | null = null;
 	console.log('    absorb（工程上为什么不物化 K/V）：');
 	// 把 W_UK 折进 Q 之后，注意力可以直接在潜空间里算：
 	//   (q_nope · W_UK) · c_KV  ==  q_nope · k_nope
-	// 这就是 sglang 的 forward_absorb：缓存里的 c_KV 既当 K 又当 V。
+	// 这就是吸收式（absorb）形式：缓存里的 c_KV 既当 K 又当 V。
 	const scaleM = 1 / Math.sqrt(dqk);
 	let absorbErr = 0;
 	for (let h = 0; h < H; h++)
@@ -1616,12 +1625,12 @@ let mlaDemoRef: LlmFlowResult | null = null;
 		assert(
 			JSON.stringify(kvView.blocks[0].data) === JSON.stringify(t.cKvNorm) &&
 				JSON.stringify(kvView.blocks[1].data) === JSON.stringify(t.kPe),
-			'缓存里存的就是 [RMSNorm(c_KV) | RoPE(k_pe)]（与 sglang 写入缓存的内容一致）'
+			'缓存里存的就是 [RMSNorm(c_KV) | RoPE(k_pe)]（与工程实现的缓存内容一致）'
 		);
 	}
 
 	// 步数变多后，底部 ⏩ 仍要能一路翻到最后——
-	// GSAP 的 time↔progress 精度误差在步数多时最容易在边界上暴露
+	// 时间轴的 time↔progress 精度误差在步数多时最容易在边界上暴露
 	assertNoDuplicateMatrices(mlaDemo.steps, 'MLA');
 	const seenM: number[] = [];
 	const playerM = createPlayer(mlaDemo.steps, (p) => seenM.push(p.stepIndex));
@@ -1720,7 +1729,7 @@ console.log('\n[MLA 的「矩阵吸收合并」执行方式]');
 		barErr < 1e-12,
 		`W̄^UQ = W^UQ·W^UKᵀ 逐元素成立（head 0，最大误差 ${barErr.toExponential(1)}）`
 	);
-	// 手工验算合并公式：W̄^O = W^UV·W^O（仓库记法 `[dc × dv] · [dv × d]`，收缩维 dv，**不转置**；
+	// 手工验算合并公式：W̄^O = W^UV·W^O（本项目记法 `[dc × dv] · [dv × d]`，收缩维 dv，**不转置**；
 	// 论文按 `[out × in]` 写，同一个矩阵写成 W^O·W^UV）
 	let barOErr = 0;
 	for (let c = 0; c < dc; c++)
@@ -3163,7 +3172,7 @@ console.log('\n[DeepSeek V4.1 CSA2：Full / Reindex / Reuse]');
 console.log('\n[DeepSeek V4 mHC 残差]');
 {
 	// 4 条并行残差流，每个子层前 pre 混合、算完 post 写回。
-	// 对照 sglang `hc_pre` / `hc_post` / `hc_head_torch` 逐行实现，这里验证数学正确性。
+	// 对照 mHC 的 `hc_pre` / `hc_post` / `hc_head` 逐行实现，这里验证数学正确性。
 	const v4 = buildLlmFlow({ modelId: 'v4-flash', attnId: '', ffnId: 'auto', layer: 0 });
 	const cfg = V4_FLASH_MODEL.cfg;
 	const hc = cfg.hc_mult!;
@@ -3180,7 +3189,7 @@ console.log('\n[DeepSeek V4 mHC 残差]');
 	assert(
 		streamsIn.length === hc && streamsIn.every((s, k) => k === 0 || JSON.stringify(s) === JSON.stringify(streamsIn[0])),
 		`第 0 层 ${hc} 条流是同一份 embedding（真实 ` +
-			`deepseek_v4.py:4685 unsqueeze(1).repeat(1, hc_mult, 1)）`
+			`真实实现里 unsqueeze(1).repeat(1, hc_mult, 1)）`
 	);
 
 	// 门控范围：pre ∈ (ε, 1+ε)、post ∈ (0, 2)
@@ -3309,6 +3318,311 @@ console.log('\n[DeepSeek V4 hash 路由]');
 	assert(
 		!!lTrace.routerLogits && !!lTrace.routerProbs,
 		`第 ${HASH_N} 层之后仍是学出来的路由（有 W_router 打分）`
+	);
+}
+
+console.log('\n[内核机制：FlashAttention]');
+{
+	// 默认：N=16、B=4、因果 → 4×4 个块，只有下三角（含对角线）10 块真正要算
+	const t = computeFlash();
+	assert(t.blocks.length === 10, `因果下只算 10 个块（4×4 的下三角），实际 ${t.blocks.length}`);
+	assert(t.skipped.length === 6, `整块落在因果线右侧的 6 个块被跳过，实际 ${t.skipped.length}`);
+	assert(
+		t.skipped.every((s) => t.kvBlocks[s.j].from > t.qBlocks[s.i].to - 1),
+		'被跳过的块确实整块在因果线右侧（k0 > q1）'
+	);
+	assert(
+		t.maxAbsErr < 1e-9,
+		`FlashAttention 与朴素 softmax 的输出逐元素一致（最大误差 ${t.maxAbsErr.toExponential(2)}）`
+	);
+
+	// 每个块的 online 更新恒等式
+	let worstScale = 0;
+	let worstL = 0;
+	let worstO = 0;
+	let badShape = 0;
+	for (const b of t.blocks) {
+		const rows = b.q1 - b.q0;
+		const cols = b.k1 - b.k0;
+		if (b.S.length !== rows || b.S[0]?.length !== cols) badShape++;
+		if (b.mask.length !== rows || b.mask[0]?.length !== cols) badShape++;
+		if (b.P.length !== rows || b.P[0]?.length !== cols) badShape++;
+		if (b.PV.length !== rows || b.PV[0]?.length !== t.cfg.d) badShape++;
+		for (let r = 0; r < rows; r++) {
+			const mNew = Math.max(b.mOld[r], b.mTilde[r]);
+			if (Number.isFinite(b.mTilde[r])) {
+				worstScale = Math.max(worstScale, Math.abs(b.mNew[r] - mNew));
+			}
+			const l = b.scaleOld[r] * b.lOld[r] + b.scaleNew[r] * b.lTilde[r];
+			worstL = Math.max(worstL, Math.abs(b.lNew[r] - l));
+			for (let c = 0; c < t.cfg.d; c++) {
+				const o = b.scaleOld[r] * b.OOld[r][c] + b.scaleNew[r] * b.PV[r][c];
+				worstO = Math.max(worstO, Math.abs(b.ONew[r][c] - o));
+			}
+			// 被掩码的位置不贡献：P 必须是 0
+			for (let c = 0; c < cols; c++) {
+				if (!b.mask[r][c] && b.P[r][c] !== 0) badShape++;
+			}
+		}
+	}
+	assert(badShape === 0, '每个块的 S / mask / P / PV 形状一致，且被掩码的位置 P = 0');
+	assert(worstScale < 1e-12, `m′ = max(m, m̃)（最大偏差 ${worstScale.toExponential(1)}）`);
+	let worstTilde = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			let mx = -Infinity;
+			for (let c = 0; c < b.k1 - b.k0; c++) {
+				if (b.mask[r][c]) mx = Math.max(mx, b.S[r][c]);
+			}
+			worstTilde = Math.max(worstTilde, Math.abs(b.mTilde[r] - mx));
+		}
+	}
+	assert(worstTilde < 1e-12, `m̃ 确实是每行有效列的最大值（最大偏差 ${worstTilde.toExponential(1)}）`);
+	let worstShift = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			for (let c = 0; c < b.k1 - b.k0; c++) {
+				if (!b.mask[r][c]) {
+					assert(b.Sshift[r][c] === -Infinity, '被 mask 的 S−m̃ 位置应为 -Infinity');
+					continue;
+				}
+				worstShift = Math.max(worstShift, Math.abs(b.Sshift[r][c] - (b.S[r][c] - b.mTilde[r])));
+			}
+		}
+	}
+	assert(worstShift < 1e-12, `S̃ = S − m̃（最大偏差 ${worstShift.toExponential(1)}）`);
+
+	let worstP = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			for (let c = 0; c < b.k1 - b.k0; c++) {
+				const expected = b.mask[r][c] ? Math.exp(b.Sshift[r][c]) : 0;
+				worstP = Math.max(worstP, Math.abs(b.P[r][c] - expected));
+			}
+		}
+	}
+	assert(worstP < 1e-12, `P̃ = exp(S − m̃)，被 mask 处为 0（最大偏差 ${worstP.toExponential(1)}）`);
+
+	let worstPv = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			for (let c = 0; c < t.cfg.d; c++) {
+				let s = 0;
+				for (let kk = 0; kk < b.k1 - b.k0; kk++) s += b.P[r][kk] * t.V[b.k0 + kk][c];
+				worstPv = Math.max(worstPv, Math.abs(s - b.PV[r][c]));
+			}
+		}
+	}
+	assert(worstPv < 1e-12, `P̃V = P̃ · V_j（最大偏差 ${worstPv.toExponential(1)}）`);
+	assert(worstL < 1e-12, `ℓ′ = e^{m−m′}ℓ + e^{m̃−m′}ℓ̃（最大偏差 ${worstL.toExponential(1)}）`);
+	assert(worstO < 1e-12, `Õ′ = e^{m−m′}Õ + e^{m̃−m′}P̃V（最大偏差 ${worstO.toExponential(1)}）`);
+
+	let worstM = 0;
+	for (const f of t.finals) {
+		assert(f.l.every((v) => v > 0), `第 ${f.i} 个 Q 块的 ℓ 严格为正（softmax 分母）`);
+		// m 是**每一行**跨所有 KV 块的行最大值（不是跨行单调）
+		for (let r = 0; r < f.to - f.from; r++) {
+			const q = f.from + r;
+			let rowMax = -Infinity;
+			for (let k = 0; k < t.cfg.N; k++) {
+				if (t.maskFull[q][k]) rowMax = Math.max(rowMax, t.Sfull[q][k]);
+			}
+			worstM = Math.max(worstM, Math.abs(f.m[r] - rowMax));
+		}
+	}
+	assert(worstM < 1e-12, `每个 Q 块最终的 m = 该行跨所有块的行最大值（最大偏差 ${worstM.toExponential(1)}）`);
+
+	// FA1 的 HBM 账本：K/V 每外层一次，Q/Õ 每内层一次
+	const io = flashIoFa1(t);
+	const sumPart = (k: 'naive' | 'flash') => io.parts.reduce((a, p) => a + p[k], 0);
+	assert(
+		sumPart('naive') === io.naive && sumPart('flash') === io.flash,
+		`FA1 账本四项加总 = 总数（标准 ${sumPart('naive')}、Flash ${sumPart('flash')}）`
+	);
+	assert(
+		io.flash > io.naive,
+		`FA1 在 N=16 的演示尺寸下反而多读（${io.flash} > ${io.naive}，${io.ratio.toFixed(2)}×）——短序列的 Q/Õ 重读占主导`
+	);
+	assert(
+		io.projected.ratio > 1.2 && io.projected.ratio < 1.6,
+		`外推到 N=8192/d=128/Bc=128：FA1 约省 ${io.projected.ratio.toFixed(2)}×（比 FA2 的 ~2× 少）`
+	);
+
+	// 换块大小：数学必须不变
+	for (const blk of [4, 8]) {
+		const x = computeFlash({ Br: blk, Bc: blk });
+		assert(
+			x.maxAbsErr < 1e-9,
+			`块大小 ${blk}：输出仍与朴素 softmax 一致（误差 ${x.maxAbsErr.toExponential(1)}）`
+		);
+		assert(
+			x.blocks.length === ((16 / blk) * (16 / blk + 1)) / 2,
+			`块大小 ${blk}：因果下算 ${x.blocks.length} 块（下三角）`
+		);
+	}
+
+	// 关掉因果：全部 16 块都要算
+	const full = computeFlash({ causal: false });
+	assert(full.skipped.length === 0 && full.blocks.length === 16, '关掉因果后 16 块全算、无跳过');
+	assert(full.maxAbsErr < 1e-9, `关掉因果后仍与朴素 softmax 一致（${full.maxAbsErr.toExponential(1)}）`);
+
+	// Br ≠ Bc 的边角块：某些行的整块都被掩码，不能让 exp(-∞ − -∞) 变成 NaN
+	const rect = computeFlash({ Br: 8, Bc: 4 });
+	assert(
+		rect.maxAbsErr < 1e-9,
+		`Br=8 / Bc=4（有整行被掩码的边角块）：无 NaN，误差 ${rect.maxAbsErr.toExponential(1)}`
+	);
+	assert(
+		rect.O.every((row) => row.every(Number.isFinite)),
+		'Br ≠ Bc 时输出仍然全部有限'
+	);
+
+	// ── FA1 循环程序 ───────────────────────────────────
+	const program = buildFlashProgram(t, 'fa1');
+	const phases = program.phases;
+	assert(program.schedule === 'fa1', '默认调度是 FA1（KV 外层 / Q 内层）');
+	assert(phases[0]?.kind === 'intro' && phases[phases.length - 1]?.kind === 'final', '首尾是 intro / final');
+	assert(program.processed.size === 10, `内层迭代里 10 个块要算，实际 ${program.processed.size}`);
+	assert(program.skipped.size === 6, `6 个整块在因果线右侧，实际 ${program.skipped.size}`);
+	assert(program.masked.size === 4, `4 个对角线块需要 mask，实际 ${program.masked.size}`);
+	assert(
+		program.iterations.length === 16 && program.iterations.filter((it) => it.skipped).length === 6,
+		'内层迭代 16 个（4×4），其中 6 个跳过'
+	);
+
+	// 时间轴首尾相接
+	for (let i = 1; i < phases.length; i++) {
+		assert(
+			phases[i].startMs === phases[i - 1].startMs + phases[i - 1].durationMs,
+			`阶段 ${phases[i - 1].id} 与 ${phases[i].id} 时间轴首尾相接`
+		);
+	}
+	assert(
+		phases[phases.length - 1].startMs + phases[phases.length - 1].durationMs === program.totalMs,
+		'最后一个阶段结束 = 总时长'
+	);
+
+	// 循环顺序：KV 外层递增，每个外层先 load-k / load-v，再扫内层 Q
+	let lastOuter = -1;
+	for (const p of phases) {
+		if (p.kind === 'normalize' || p.kind === 'final') continue;
+		assert(p.outerIndex >= lastOuter, `阶段 ${p.id} 的 outerIndex 不倒退`);
+		lastOuter = p.outerIndex;
+	}
+	for (const j of [0, 1, 2, 3]) {
+		const outer = phases.filter((p) => p.kv === j);
+		assert(outer[0]?.kind === 'load-kv', `KV 块 ${j}：K / V 在同一页一起载入`);
+	}
+	const iterationOrder = program.iterations.map((it) => `${it.kv}:${it.q}`).join(',');
+	const expectOrder = [0, 1, 2, 3]
+		.flatMap((j) => [0, 1, 2, 3].map((i) => `${j}:${i}`))
+		.join(',');
+	assert(iterationOrder === expectOrder, `内层迭代顺序 = KV 外层、Q 内层（${iterationOrder}）`);
+
+	// 每个 (q,kv) 的阶段序列
+	const kindsOf = (q: number, kv: number) =>
+		phases.filter((p) => p.q === q && p.kv === kv).map((p) => p.kind);
+	for (const j of [0, 1, 2, 3]) {
+		for (const i of [0, 1, 2, 3]) {
+			const k = `${i}:${j}`;
+			const kinds = kindsOf(i, j);
+			if (program.skipped.has(k)) {
+				assert(kinds.join(',') === 'skip', `(${i},${j}) 跳过：只有 skip，不载入 Q/K/V、不算 S`);
+			} else {
+				assert(kinds[0] === 'load-q' && kinds[1] === 'score', `(${i},${j})：先载入 Q，再算 S`);
+				assert(
+					kinds.includes('mask') === program.masked.has(k),
+					`(${i},${j})：mask 阶段只在需要掩码的块出现`
+				);
+				assert(kinds.includes('max'), `(${i},${j})：求行最大值是独立阶段`);
+				assert(
+					kinds.indexOf('max') > kinds.indexOf('score') &&
+						(program.masked.has(k) ? kinds.indexOf('max') > kinds.indexOf('mask') : true),
+					`(${i},${j})：先算 S / mask，再求 m̃`
+				);
+				assert(kinds.includes('exp'), `(${i},${j})：P̃ = exp(S−m̃) 是独立阶段`);
+				assert(
+					kinds.indexOf('exp') > kinds.indexOf('max') && kinds.indexOf('exp') < kinds.indexOf('pv'),
+					`(${i},${j})：求完 m′ 先算 P̃，再算 P̃V`
+				);
+				assert(kinds.includes('pv'), `(${i},${j})：P̃V 是独立阶段`);
+				assert(
+					kinds.indexOf('pv') > kinds.indexOf('exp') && kinds.indexOf('pv') < kinds.indexOf('update'),
+					`(${i},${j})：P̃ 之后算 P̃V，再做 online 更新`
+				);
+				assert(
+					kinds[kinds.length - 1] === 'update' && kinds.indexOf('update') > kinds.indexOf('pv'),
+					`(${i},${j})：P̃V 之后才做 online 更新`
+				);
+			}
+		}
+	}
+	assert(
+		[...program.masked].sort().join(',') === '0:0,1:1,2:2,3:3',
+		`只有对角线块需要 mask（${[...program.masked].sort().join(',')}）`
+	);
+
+	// 归一化在**所有** Q/KV 循环之后，且只有一次
+	const normalizeIdx = phases.findIndex((p) => p.kind === 'normalize');
+	const lastUpdateIdx = phases.map((p) => p.kind).lastIndexOf('update');
+	assert(normalizeIdx > lastUpdateIdx, '归一化在所有 update 之后（FA1：循环结束才除 ℓ）');
+	assert(phases.filter((p) => p.kind === 'normalize').length === 1, '归一化只有一次');
+
+	// cursor：每个阶段起点 / 终点都能对上
+	for (const p of phases) {
+		const c0 = cursorAt(phases, p.startMs);
+		assert(c0.phase.id === p.id && c0.progress < 1e-9, `cursor 在 ${p.id} 起点：阶段正确、进度 0`);
+		const c1 = cursorAt(phases, p.startMs + p.durationMs - 1e-3);
+		assert(
+			c1.phase.id === p.id && c1.progress > 0.99,
+			`cursor 在 ${p.id} 终点前：阶段正确、进度 ≈1`
+		);
+	}
+	assert(
+		cursorAt(phases, program.totalMs).phase.kind === 'final',
+		'total 时刻的 cursor 停在 final'
+	);
+
+	// 播放器：循环级跳转
+	let cur: FlashCursor = cursorAt(phases, 0);
+	const player = createProgramPlayer(program, (c) => {
+		cur = c;
+	});
+	player.seekBlock(0, 0);
+	assert(
+		cur.phase.kind === 'load-q' && cur.q === 0 && cur.kv === 0,
+		'seekBlock(0,0) 落在 Q0 × KV0 的 load-q'
+	);
+	player.nextQ();
+	assert(cur.q === 1 && cur.kv === 0, `nextQ 从 Q0 到 Q1（实际 Q${cur.q} × KV${cur.kv}）`);
+	player.nextKV();
+	assert(
+		cur.phase.kind === 'load-kv' && cur.kv === 1,
+		`nextKV 到 KV1 的 load-kv（实际 ${cur.phase.kind} × KV${cur.kv}）`
+	);
+	player.seekPhase(0, 0, 'score');
+	assert(cur.phase.kind === 'score', 'seekPhase 能精确落到 score');
+	player.seekBlock(0, 1);
+	assert(
+		cur.phase.kind === 'skip' && cur.q === 0 && cur.kv === 1,
+		'seekBlock(0,1) 落在跳过阶段（整块在因果线右侧）'
+	);
+	player.restart();
+	let guard = 0;
+	while (cur.phase.kind !== 'final' && guard++ < phases.length + 5) player.nextPhase();
+	assert(cur.phase.kind === 'final', 'nextPhase 能一路推进到 final');
+	player.destroy();
+
+	assert(
+		FLASH_SCHEDULES.fa2.implemented === false && FLASH_SCHEDULES.fa3.implemented === false,
+		'FA2 / FA3 调度接口已预留（当前未实现）'
+	);
+
+	// 确定性
+	const again = computeFlash();
+	assert(
+		JSON.stringify(again.O) === JSON.stringify(t.O),
+		'固定 seed：重复运行输出完全一致'
 	);
 }
 
