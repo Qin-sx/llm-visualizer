@@ -18,7 +18,7 @@
 	 */
 	import type { EwiseView, MatRef, MatmulView } from '$lib/core/types';
 	import { refKey } from '$lib/core/overview';
-	import { matmulCellSize } from '$lib/core/steps';
+	import { matmulCellSize, MIN_PHASE_MS, MS_PER_CELL, phaseCells } from '$lib/core/steps';
 	import MatrixGrid from './MatrixGrid.svelte';
 	import { realLabel } from './realShape';
 	import Emph from './Emph.svelte';
@@ -57,6 +57,8 @@
 	const cols = $derived(outData[0]?.length ?? 0);
 	const k = $derived(aData[0]?.length ?? 0);
 	const bCols = $derived(bData[0]?.length ?? 0);
+	/** a 的列下标：a 只有 1 列时**广播**到 b / out 的每一列（如 gate [16×1] ⊙ v [16×8]） */
+	const aJ = (j: number) => (k <= 1 ? 0 : j);
 
 	/**
 	 * 输出格子的揭示序列。
@@ -82,15 +84,33 @@
 		return list;
 	});
 
+	// ── 第二段（`then` 逐元素相加，如 gate·v + x → x'）──
+	const hasThen = $derived(ewise && !!(view as EwiseView).then);
+	const thenTerm = $derived(hasThen ? (view as EwiseView).then!.term : undefined);
+	const thenResult = $derived(hasThen ? (view as EwiseView).then!.result : undefined);
+	const thenData = $derived(thenResult?.data ?? []);
+	/** 两段时间边界（与页级时长共用 phaseCells 的计算）：先算完 out、再逐行加 term → result */
+	const segMs = $derived(phaseCells(view).map((c) => Math.max(MIN_PHASE_MS, c * MS_PER_CELL)));
+	const totalMs = $derived(Math.max(1, segMs.reduce((a, b) => a + b, 0)));
+	const end1 = $derived(segMs[0] / totalMs);
+	/** 第一段（乘积）进度；无 then 时就是整页进度 */
+	const p1 = $derived(hasThen ? Math.min(1, progress / end1) : progress);
+	/** 第二段（加回）进度 */
+	const p2 = $derived(hasThen ? Math.min(1, Math.max(0, (progress - end1) / (1 - end1))) : 1);
+	/** 第二段已加完的行：result 逐行揭示，out / term 逐行加框 */
+	const doneRows2 = $derived(Math.min(rows, Math.round(p2 * rows)));
+	const currentRow2 = $derived(Math.min(Math.max(0, rows - 1), doneRows2));
+
 	// ── 由进度推出"算到哪一格"（匀速） ────────────
 	// 逐组揭示时**整组的一列一起出**（一次跳 `groupRows` 个格子）：`w ⊙ v` 那一步
 	// 一组 4 个 token 的同一列是"一起算、加起来得到那一条"的，一格一格点会把整段播放
 	// 拖得很慢也看不出组的概念。结果 `v̄` 的 `groupRows` 换算式
 	// 正好是每 4 格出 1 格，和这里的整列 chunk 严格同步。
+	// 有 `then` 时用**第一段进度** `p1`（第二段是加回，out 已全揭示）。
 	const revealed = $derived(
 		groupRows > 0
-			? Math.min(cells.length, Math.round((progress * cells.length) / groupRows) * groupRows)
-			: Math.min(cells.length, Math.round(progress * cells.length))
+			? Math.min(cells.length, Math.round((p1 * cells.length) / groupRows) * groupRows)
+			: Math.min(cells.length, Math.round(p1 * cells.length))
 	);
 	const currentIdx = $derived(Math.min(cells.length - 1, revealed));
 	const current = $derived(cells[currentIdx] ?? [0, 0]);
@@ -117,6 +137,13 @@
 		return d;
 	});
 
+	/** 第二段 result 的逐行揭示 */
+	const thenDisplay = $derived.by(() => {
+		const d: (number | null)[][] = thenData.map((row) => row.map(() => null));
+		for (let i = 0; i < doneRows2; i++) d[i] = thenData[i];
+		return d;
+	});
+
 	const aRow = $derived(aData[ci] ?? []);
 	const bCol = $derived(bData.map((r) => r[cj]));
 	/**
@@ -127,7 +154,7 @@
 	 */
 	const products = $derived(
 		ewise
-			? [{ a: aRow[cj], b: bData[ci]?.[cj], prod: (aRow[cj] ?? 0) * (bData[ci]?.[cj] ?? 0) }]
+			? [{ a: aRow[aJ(cj)], b: bData[ci]?.[cj], prod: (aRow[aJ(cj)] ?? 0) * (bData[ci]?.[cj] ?? 0) }]
 			: aRow.map((v, p) => ({ a: v, b: bCol[p], prod: v * (bCol[p] ?? 0) }))
 	);
 	const sum = $derived(products.reduce((s, t) => s + t.prod, 0));
@@ -139,6 +166,10 @@
 	 * 全算完（`activeGroupRows` 为 null）时显示最后一组最后一列，明细框不空着。
 	 */
 	const activeChunkCells = $derived.by<[number, number][]>(() => {
+		if (groupRows <= 0) {
+			// 不分组（普通逐元素）：只看当前那一个格子（a 单列时广播）
+			return [[ci, cj]];
+		}
 		const grp = activeGroupRows;
 		const g0 = grp ? grp[0] : rows - (rows % groupRows || groupRows);
 		const g1 = grp ? grp[1] : Math.min(rows - 1, g0 + groupRows - 1);
@@ -147,10 +178,14 @@
 		for (let i = g0; i <= g1; i++) list.push([i, j]);
 		return list;
 	});
+	/** 不分组时没有"按列加起来"（每格独立 a×b），只显示当前乘式 */
+	const groupedSum = $derived(groupRows > 0);
 	/** 这一组的 4 个乘式**按列加起来** = 结果 `v̄` 的那一格（"算出 v̄ 的过程"就在这） */
-	const chunkSum = $derived(activeChunkCells.reduce((s, [i, j]) => s + aData[i][j] * bData[i][j], 0));
+	const chunkSum = $derived(
+		groupedSum ? activeChunkCells.reduce((s, [i, j]) => s + aData[i][aJ(j)] * bData[i][j], 0) : 0
+	);
 	/** 正在算的这一组在结果 `v̄` 里的行号（组序） */
-	const chunkGroup = $derived(activeGroupRows ? activeGroupRows[0] / groupRows : rows / groupRows - 1);
+	const chunkGroup = $derived(groupRows > 0 ? (activeGroupRows ? activeGroupRows[0] / groupRows : rows / groupRows - 1) : 0);
 
 	// 横向并排时（compact）把格子缩小，让 Q·Kᵀ → mask → P·V 能排进一行。
 	// 公式与 verify 共用（`core/steps.ts`）——"能不能逐格显示数字"只有一份判定。
@@ -174,8 +209,12 @@
 	 *
 	 * 这是**纯数据**（列数 × 格子边长），不看渲染结果——`max-content` 和 `1fr` 都由浏览器算，
 	 * 所以不会出现"量 → 改 → 再量"的自激循环。
+	 *
+	 * 逐元素用**本视图最宽的矩阵**（`max(k, bCols, cols)`）而不是 a 的列数：a 只有 1 列
+	 * （如 gate [16×1] ⊙ v [16×8]）时，按 1 列算的 cap（≈30px）会把注解挤成窄条——矩阵窄，
+	 * 但旁边那串来源注解要地方展开。
 	 */
-	const cap = $derived((k * cellSize * 5) / 4);
+	const cap = $derived(((ewise ? Math.max(k, bCols, cols) : k) * cellSize * 5) / 4);
 
 	const fmt = (v: number | null | undefined) =>
 		v === null || v === undefined ? '—' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
@@ -268,10 +307,12 @@
 		并排时如果也摊，会把这一格的 max-content 撑大（并排的"内容宽度"正是它决定的）→
 		顶出整行；`fillWidth` 那两页还靠内容宽度反推格子，撑大后格子会缩到下限。
 	-->
-	<div class="matrices" style={compact ? null : `--cap:${cap}px;--last:1fr`}>
+	<div class="matrices" class:then={hasThen} style={compact ? null : `--cap:${cap}px;--last:1fr`}>
 		<div class="cell-info">
 			<div class="counter">
-				{#if compact}
+				{#if hasThen && p2 > 0 && p2 < 1}
+					已加 <b>{doneRows2}</b> / {rows} 行
+				{:else if compact}
 					<b>{revealed}</b>/{cells.length} 格
 				{:else}
 					已算出 <b>{revealed}</b> / {cells.length} 个元素
@@ -283,8 +324,9 @@
 			{#if !compact}
 				<div class="legend">
 					{#if ewise}
-						<!-- 逐元素：两个操作数取的是**同一个格子**，不是"一行 × 一列" -->
-						<i class="sw row"></i>{view.a.name}[{ci}][{cj}] × {view.b.name}[{ci}][{cj}]
+						<!-- 逐元素：两个操作数取的是**同一个格子**，不是"一行 × 一列"；
+						     a 只有 1 列时广播（gate [16×1] ⊙ v [16×8]） -->
+						<i class="sw row"></i>{view.a.name}[{ci}][{aJ(cj)}] × {view.b.name}[{ci}][{cj}]
 					{:else}
 						<i class="sw row"></i>A 的第 {ci} 行
 						<i class="sw col"></i>B 的第 {cj} 列
@@ -304,7 +346,7 @@
 		<div class="cell-x" bind:this={cellXEl}>
 			{@render matBlock(
 				ewise
-					? { ref: view.a, data: aData, hlCell: current, hlRows: activeGroupRows ?? undefined }
+					? { ref: view.a, data: aData, hlCell: k <= 1 ? [ci, 0] : current, hlRows: activeGroupRows ?? undefined }
 					: { ref: view.a, data: aData, hlRow: ci }
 			)}
 		</div>
@@ -314,7 +356,9 @@
 				ref: view.out,
 				data: outDisplay,
 				accent: true,
-				hlCell: current,
+				// 第二段（加回）时 out 已全揭示，改成逐行加框（和 term / result 同步）
+				hlRow: hasThen && p2 > 0 ? currentRow2 : undefined,
+				hlCell: hasThen && p2 > 0 ? null : current,
 				hlCols: view.highlightCols,
 				// 逐组揭示时框**正在算的那一组**（不写死）；别的场合沿用视图自己的 `highlightRows`
 				hlRows: activeGroupRows ?? (view.kind === 'ewise' ? view.highlightRows : undefined),
@@ -323,6 +367,29 @@
 				busyRows: activeGroupRows ?? undefined
 			})}
 		</div>
+
+		{#if hasThen && thenTerm && thenResult}
+			<div class="cell-then-mid">
+				<div class="op">{(view as EwiseView).then?.op ?? '+'}</div>
+				<div class="ar">──▶</div>
+				<div class="hint">逐行相加</div>
+			</div>
+			<div class="cell-then-term">
+				{@render matBlock({
+					ref: thenTerm,
+					data: thenTerm.data ?? [],
+					hlRow: p2 > 0 ? currentRow2 : undefined
+				})}
+			</div>
+			<div class="cell-then-result">
+				{@render matBlock({
+					ref: thenResult,
+					data: thenDisplay,
+					accent: true,
+					hlRow: p2 > 0 ? currentRow2 : undefined
+				})}
+			</div>
+		{/if}
 	</div>
 
 	<!--
@@ -343,6 +410,7 @@
 		宽不钳到矩阵网格：这一行右侧本来就是空的，明细框占满整行。
 		矩阵乘：仍是当前元素 `Σ_p A[i][p]·B[p][j]` 的逐项明细（那是它的教学点，一格一格走）。
 	-->
+	{#if !(view.kind === 'ewise' && view.hideCalc)}
 	<div class="calc" style={!ewise && compact && gridW ? `max-width:${gridW}px` : ewise && rowW ? `width:${Math.min(rowW, 340)}px` : null}>
 		{#if ewise}
 			<!-- 4 个乘式排 2×2：一格一列（`repeat(4, 1fr)`）时每列只有 ~120px，乘式（nowrap）
@@ -355,22 +423,25 @@
 					{@const bi = c[0]}
 					{@const bj = c[1]}
 					<div class="pair">
-						<span class="pv">{view.a.name}[{bi}][{bj}]</span>
+						<span class="pv">{view.a.name}[{bi}][{aJ(bj)}]</span>
 						<span class="tx">×</span>
 						<span class="pv">{view.b.name}[{bi}][{bj}]</span>
 						<span class="eqop">=</span>
-						<b class="psum">{fmt(aData[bi][bj] * bData[bi][bj])}</b>
+						<b class="psum">{fmt(aData[bi][aJ(bj)] * bData[bi][bj])}</b>
 					</div>
 				{/each}
 			</div>
-			<!-- 这一组的 4 个乘式**按列加起来** = 右边结果 v̄ 的那一格——"算出 v̄"的过程就展示在这里 -->
-			<div class="bulk-sum">
-				<span class="sumcap">按列加起来</span>
-				<span class="eqop">=</span>
-				<b class="psum">{fmt(chunkSum)}</b>
-				<span class="eqop">→</span>
-				<b class="vbar">v̄[{chunkGroup}][{cj}]</b>
-			</div>
+			<!-- 这一组的 4 个乘式**按列加起来** = 右边结果 v̄ 的那一格——"算出 v̄"的过程就展示在这里
+			     （不分组、逐元素每格独立时不显示） -->
+			{#if groupedSum}
+				<div class="bulk-sum">
+					<span class="sumcap">按列加起来</span>
+					<span class="eqop">=</span>
+					<b class="psum">{fmt(chunkSum)}</b>
+					<span class="eqop">→</span>
+					<b class="vbar">v̄[{chunkGroup}][{cj}]</b>
+				</div>
+			{/if}
 		{:else}
 			<div class="eq">
 				<b>{view.out.name}[{ci}][{cj}]</b>
@@ -398,6 +469,7 @@
 			{/if}
 		{/if}
 	</div>
+	{/if}
 </div>
 
 <style>
@@ -481,6 +553,33 @@
 	}
 	.cell-q {
 		grid-area: 2 / 2;
+	}
+	/*
+	 * 第二段（`then` 逐元素相加，如 engram 的 gate·v + x → x'）：4 列 3 行——
+	 * term 画在 out（gate·v）的**正下方**（同 x 坐标）、result 画在最右列、
+	 * **垂直居中**在 out 与 term 之间（`grid-row: 2 / 4` + `align-self: center`）。
+	 */
+	.matrices.then {
+		grid-template-columns:
+			minmax(auto, var(--cap, auto)) minmax(auto, var(--cap, auto))
+			auto minmax(auto, var(--last, auto));
+	}
+	.cell-then-term {
+		grid-area: 3 / 2;
+	}
+	.cell-then-result {
+		grid-area: 2 / 4;
+		grid-row: 2 / 4;
+		align-self: center;
+	}
+	.cell-then-mid {
+		grid-area: 2 / 3;
+		grid-row: 2 / 4;
+		align-self: center;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.1rem;
 	}
 	.counter b {
 		color: #3730a3;

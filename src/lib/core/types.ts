@@ -11,7 +11,7 @@ export type Vec = number[];
 export type Mat = number[][];
 
 // ── 插槽与表示深度 ────────────────────────────────────────
-export type SlotId = 'embedding' | 'attention' | 'kvcache' | 'ffn-moe' | 'residual' | 'lm-head';
+export type SlotId = 'embedding' | 'attention' | 'kvcache' | 'ffn-moe' | 'residual' | 'engram' | 'lm-head';
 
 /**
  * L0 叙述级：一个节点 + 公式 + 一段文字
@@ -299,11 +299,19 @@ export interface BarsView extends TensorViewBase {
 }
 
 /** 矩阵乘法中的一个操作数：可只带形状（大矩阵），也可带数据（小矩阵） */
-export interface MatRef {	name: string;
+export interface MatRef {
+	name: string;
 	label?: string;
 	shape: number[];
 	/** 有数据才能展示具体数值 */
 	data?: Mat;
+	/**
+	 * 矩阵**每行的左侧标签**（如 engram 规范化页的 token 单词：`["The", "quick", …]`）。
+	 *
+	 * 长度必须等于 `data` 的行数；渲染在矩阵左边一列（SVG 用 `viewBox` 向左扩展，
+	 * 格子的坐标不变）。没有它 = 不渲染标签列（现有视图全部不受影响）。
+	 */
+	rowLabels?: string[];
 	/**
 	 * 真实模型中的形状（如 DeepSeek R1 的 [7168 × 7168]）。
 	 * 用于在矩阵旁标注"真实 size 是多少、此处缩小了几倍"。
@@ -382,18 +390,6 @@ export interface MatmulView extends TensorViewBase {
 	scaleNote?: string;
 }
 
-/**
- * 逐元素二元运算视图：`out[i][j] = a[i][j] ⊙ b[i][j]`（两个操作数**同形状**）。
- *
- * 排布与 `MatmulView` 完全一样（`b` 右上、`a` 左下、`out` 右下），读法也照旧
- * （横向 `a` → `out`、纵向 `b` → `out`）；区别只有一个：**没有 Σ**——
- * 每个输出格只由两个**同位置**的输入格决定，所以高亮的是同一个格子，
- * 算式框里也只有一项（不是 `Σ_p`）。
- *
- * 用在组内加权平均那一步：`w ⊙ v`——两个操作数都画出来
- * （`v` 取自 `[v | s]` 的值那几列、`w` 就是上一步 softmax 的结果），
- * 而不是只画一个"已经乘过权重"的结果矩阵。
- */
 export interface EwiseView extends TensorViewBase {
 	kind: 'ewise';
 	a: MatRef;
@@ -418,6 +414,23 @@ export interface EwiseView extends TensorViewBase {
 	 * （所以不用再手写 `highlightRows`）。
 	 */
 	groupRows?: number;
+	/**
+	 * 不渲染下方"正在算的乘式"明细框（`gate[i][0] × v[i][j] = …`）——
+	 * 计算过程由**页面底部**的另一块注解展示（如 engram 乘积页把逐元素相乘放到页尾）。
+	 */
+	hideCalc?: boolean;
+	/**
+	 * 可选第二段：`out` 只画一次，接着与 `term` 逐元素相加得 `result`——
+	 * 如 engram 乘积页：`gate ⊙ v → gate·v`，然后 `gate·v + x → x'`，**同一个图里先后播**。
+	 *
+	 * term 画在 out 的**正下方**（同 x 坐标）、result 画在右侧**垂直居中**在 out 与 term 之间；
+	 * 第二段动画里 result 逐行揭示，out 与 term 同时逐行加框。
+	 */
+	then?: {
+		op?: string;
+		term: MatRef;
+		result: MatRef;
+	};
 }
 
 /**
@@ -523,6 +536,26 @@ export interface TransformView extends TensorViewBase {
 	 */
 	highlightCols?: number[];
 	/**
+	 * **输出矩阵的动态列组框**：列下标组的有序列表，随动画进度一组一组框出
+	 * （每组 = 当前这一步正在用的列）。
+	 *
+	 * 用于"输出每一列 = 输入前若干列的组合"的场合——如滚动 XOR：2-gram 用 products
+	 * 前 2 格、3-gram 用前 3 格、4-gram 用前 4 格，动画播放时框从 `[0,1]` 扩到
+	 * `[0,1,2]` 再 `[0,1,2,3]`——"滚动"的格子直接框出来。
+	 */
+	highlightColGroups?: number[][];
+	/**
+	 * 第二段（`then`，无 `b` 时）的揭示顺序：`'row'`（默认）逐行；`'col'` **逐列**
+	 * （一列整列出现，再下一列）。
+	 *
+	 * 用于"输出每一列 = 输入前若干列的组合"且想让列与列对齐的场合——如滚动 XOR：
+	 * 2-gram 列整列出现 → 3-gram 列 → 4-gram 列，products 上的琥珀框（`highlightColGroups`）
+	 * 同步从前 2 格扩到前 4 格。
+	 */
+	revealOrder?: 'row' | 'col';
+	/** 配合 `highlightColGroups`：只框当前那一组（框"移动"而非累积保留）。缺省 = 累积。 */
+	highlightColGroupsSolo?: boolean;
+	/**
 	 * 可选：输入块先做**逐格掩码**（如因果掩码 j > i → ∅），再做逐行变换。
 	 * 有了它，掩码和后面的变换共用同一个矩阵块——`S_h` 只画一次。
 	 */
@@ -595,8 +628,18 @@ export interface SumView extends TensorViewBase {
 	kind: 'sum';
 	/** 第一段被相加的各项（同形） */
 	terms: MatRef[];
-	/** 逐项逐行的系数：`weights[j][t]` 是第 j 项在第 t 行的权重；缺省视为全 1（纯相加） */
+	/**
+	 * 逐项逐行的系数：`weights[j][t]` 是第 j 项在第 t 行的权重；缺省视为全 1（纯相加）
+	 */
 	weights?: number[][];
+	/**
+	 * 不重复画矩阵的项名（与 `terms` 里的 `name` 匹配）——矩阵由**同行左边**的另一块视图画
+	 * （如 engram 乘积页的 `gate·v`：`gate ⊙ v → gate·v` 的 ewise 输出就是它，
+	 * sum 里只留一个名字占位，"同一个矩阵只画一次"）。
+	 *
+	 * 数值 / detail 照常使用（数学上仍是求和的一项），只是不渲染那块矩阵。
+	 */
+	hiddenTermNames?: string[];
 	/**
 	 * 每项右侧**竖挂一列**（与 `terms` 一一对应）——如 mHC 的 pre 门控列：
 	 * `r_k | pre[:,k]`（读门矩阵放它作用的流旁边，逐行揭示和该项同步）。
@@ -640,6 +683,22 @@ export interface LookupView extends TensorViewBase {
 	result: MatRef;
 	/** key 的名称，如 `token id` */
 	keyName?: string;
+	/**
+	 * 结果矩阵的**一行由连续 `perRow` 次查表按列并排拼成**——如 engram 的
+	 * "每 token 查 3-gram 头0 + 4-gram 头0 两行、拼进同一行"：
+	 * `e[i] = [E[k₃ᵢ] | E[k₄ᵢ]]`，结果 [8×8] 左半 = 3-gram、右半 = 4-gram
+	 * （查表 + 拼接同一页完成，不再单独 concat 一步）。
+	 *
+	 * 此时 `keys` / `rows` 按 (token, 块) **交错**排列（`rows.length` = 结果行数 × perRow），
+	 * 揭示单位 = 一次查表（结果矩阵里的一个块，半个结果行）。
+	 * 缺省 1 = 一行一次查表（现状，如 MoE 哈希路由）。
+	 */
+	perRow?: number;
+	/**
+	 * 每个 key chip 的显示名（与 `keys` 一一对应），如 `t0·3g` / `t0·4g`；
+	 * 缺省 `t{i}`。
+	 */
+	keyLabels?: string[];
 }
 
 /**
@@ -895,6 +954,12 @@ export interface ModelConfigLike {
 	q_head_norm?: boolean;
 	/** pre-mix 是否用上一子层的结果：V4 = `false`，V4.1 = `true`（Single-Pass mHC） */
 	hc_pre_from_prev_sublayer?: boolean;
+
+	// Engram（DeepSeek V4.1 的 n-gram 哈希记忆）需要的字段，可选
+	/** 挂 engram 的层（真实 `[1, 14]`，都在编码器段）；空 = 无 engram */
+	engram_layer_ids?: number[];
+	/** 演示 token 文本（长度 = `seq_len`；含大小写/空白对照时能演"规范化后同行号"） */
+	engram_tokens?: string[];
 }
 
 /**

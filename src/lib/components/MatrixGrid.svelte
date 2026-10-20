@@ -27,18 +27,35 @@
 		highlightBlockRatio,
 		pickRows,
 		highlightColGroups,
+		highlightColGroupsSolo,
+		highlightColGroupRow,
 		highlightColProgress,
 		highlightColRatio,
 		highlightColSteps,
 		busyCol: busyColProp,
 		busyRows,
 		scanRows,
+		rowLabels,
+		rowLabelParts,
+		rowLabelPartHighlight,
 		onCellClick
 	}: {
 		/** null 表示该格尚未算出 */
 		data: (number | null)[][];
 		cellSize?: number;
 		showValues?: boolean;
+		/** 每行的左侧标签（如 engram 规范化页的 token 单词）；长度 = 行数，没有则不渲染 */
+		rowLabels?: string[];
+		/**
+		 * 每行的左侧标签**分段**（如 engram 查表页 e 左侧的 k₃ / k₄ 两个 id）——
+		 * 给了它优先于 `rowLabels`；段与段之间空一格、整行右对齐到矩阵左缘。
+		 */
+		rowLabelParts?: string[][];
+		/**
+		 * 正在高亮的标签段 `[行, 段号]`（如查表页正在取的那个 id）——琥珀加粗；
+		 * `null` / 不传 = 不高亮。
+		 */
+		rowLabelPartHighlight?: [number, number] | null;
 		highlightRow?: number;
 		highlightCol?: number;
 		highlightCell?: [number, number] | null;
@@ -123,6 +140,21 @@
 		highlightColGroups?: number[][];
 		/** 0..1：`highlightColGroups` 的推进进度（通常 = 本视图的动画单元进度）。 */
 		highlightColProgress?: number;
+		/**
+		 * 只框**当前那一组**（`solo`），而不是累积保留已框出的组。
+		 *
+		 * 用在"输出每一列 = 输入前若干列的组合"且想让"当前正在用哪几列"明确
+		 * （如滚动 XOR：2-gram 框前 2 格 → 3-gram 框前 3 格 → 4-gram 框前 4 格，
+		 * 前一组消失、框"移动"过去）。缺省 = 累积（候选池页的块列组）。
+		 */
+		highlightColGroupsSolo?: boolean;
+		/**
+		 * 列组框**只画在这一行**（高度 = 一格、y 随行移动），而不是整列。
+		 *
+		 * 配合"右侧输出逐行揭示"的场景（如滚动 XOR）：products 当前行被 XOR 用到
+		 * 的那几格，框和右侧 xor 的当前行对齐。
+		 */
+		highlightColGroupRow?: number;
 		/**
 		 * `highlightColGroups` 的段起点（= 同一单元里另一个视图的 `pickRatio`）——
 		 * 给了它 + `highlightColSteps` 后，列组出现与行标记严格同步。
@@ -292,13 +324,67 @@
 	const h = $derived(rows * cellSize);
 	const fontSize = $derived(Math.max(7, Math.min(11, cellSize * 0.36)));
 	const showText = $derived(showValues && cellSize >= 20);
+	/** 行标签列宽：最长标签的字符数 × 8px + 右间距（仅 rowLabels 存在时向左扩展）；
+	    rowLabelParts 时 = 最长那一行的所有段宽之和 + 右间距 */
+	const segW = (s: string) => s.length * 8 + 6;
+	const labelW = $derived(
+		rowLabelParts?.length
+			? Math.max(14, Math.max(...rowLabelParts.map((ps) => ps.reduce((a, s) => a + segW(s), 8))))
+			: rowLabels?.length
+				? Math.max(14, Math.max(...rowLabels.map((s) => s.length)) * 8 + 14)
+				: 0
+	);
 
 	const fill = (v: number | null) => cellColor(v, maxAbs);
 	const textColor = (v: number | null) => cellTextColor(v, maxAbs);
 	const fmt = fmtCell;
 </script>
 
-<svg width={w} height={h} class="block" class:clickable={!!onCellClick}>
+<svg
+	width={w + labelW}
+	height={h}
+	viewBox={labelW ? `${-labelW} 0 ${w + labelW} ${h}` : undefined}
+	class="block"
+	class:clickable={!!onCellClick}
+>
+	<!-- 行左侧标签：viewBox 向左扩展，格子坐标不动；标签右对齐到矩阵左缘 8px。
+	     rowLabelParts = 每行多个标签段（如 e₃|e₄ 左侧的 k₃ / k₄ 两个 id），段右对齐，
+	     rowLabelPartHighlight 指定的段（正在查的那个 id）琥珀加粗 -->
+	{#if rowLabelParts}
+		{#each rowLabelParts as parts, i (i)}
+			{#each parts as seg, j (j)}
+				{@const hl = !!rowLabelPartHighlight && rowLabelPartHighlight[0] === i && rowLabelPartHighlight[1] === j}
+				<text
+					x={-8 - parts.slice(j + 1).reduce((a, s) => a + segW(s), 0)}
+					y={i * cellSize + cellSize / 2}
+					text-anchor="end"
+					dominant-baseline="central"
+					font-size="10"
+					fill={hl ? '#b45309' : '#64748b'}
+					font-weight={hl ? 700 : undefined}
+					font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+					data-row-label="1"
+					data-row-label-part={j}
+					data-row-label-hl={hl ? '1' : undefined}
+				>{seg}</text
+				>
+			{/each}
+		{/each}
+	{:else if rowLabels}
+		{#each rowLabels as lb, i (i)}
+			<text
+				x={-8}
+				y={i * cellSize + cellSize / 2}
+				text-anchor="end"
+				dominant-baseline="central"
+				font-size="10"
+				fill="#64748b"
+				font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+				data-row-label="1"
+			>{lb}</text
+			>
+		{/each}
+	{/if}
 	{#each shown as row, i (i)}
 		{#each row as v, j (j)}
 			<rect
@@ -521,26 +607,32 @@
 		</g>
 	{/if}
 
-	<!-- 高亮列逐组出现：每组（一个选中块的条目列）一个琥珀框，随动画一组一组框出 -->
+	<!-- 高亮列逐组出现：每组（一个选中块的条目列）一个琥珀框，随动画一组一组框出；
+	     solo 时只框**当前那一组**（"移动"而不是累积保留）；
+	     `highlightColGroupRow` 给定时框只画在当前行（和右侧逐行揭示对齐） -->
 	{#if highlightColGroups && colGroupCount > 0}
 		<g data-highlight-col-groups="1">
-			{#each highlightColGroups.slice(0, colGroupCount) as group, gi (gi)}
+			{#each (highlightColGroupsSolo
+				? highlightColGroups.slice(colGroupCount - 1, colGroupCount)
+				: highlightColGroups.slice(0, colGroupCount)) as group, gi (gi)}
 				{@const cs = [...group].sort((a, b) => a - b)}
+				{@const by = highlightColGroupRow !== undefined ? highlightColGroupRow * cellSize : 0}
+				{@const bh = highlightColGroupRow !== undefined ? cellSize : h}
 				{#if cs.length}
 					<rect
 						x={cs[0] * cellSize}
-						y="0"
+						y={by}
 						width={(cs[cs.length - 1] - cs[0] + 1) * cellSize}
-						height={h}
+						height={bh}
 						fill="#f59e0b"
 						opacity="0.14"
 						pointer-events="none"
 					/>
 					<rect
 						x={cs[0] * cellSize}
-						y="0"
+						y={by}
 						width={(cs[cs.length - 1] - cs[0] + 1) * cellSize}
-						height={h}
+						height={bh}
 						fill="none"
 						stroke="#f59e0b"
 						stroke-width="2.5"

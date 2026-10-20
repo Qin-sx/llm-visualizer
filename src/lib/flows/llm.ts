@@ -17,7 +17,7 @@ import { getSemantics, registerFlow, resolvePlugin, type ResolvedPlugin } from '
 import { matmul, softmaxRow, transpose, type Mat } from '$lib/core/mat';
 import { matRefsOf } from '$lib/core/overview';
 import type { LayerCtx, SemanticsSpec, Step, TensorView } from '$lib/core/types';
-import { attnIdFor, ffnIdFor, getModel, REAL_V4_FLASH, type ModelSpec } from '$lib/model/config';
+import { attnIdFor, engramIdFor, ffnIdFor, getModel, REAL_V4_FLASH, type ModelSpec } from '$lib/model/config';
 import { forward, type LayerTrace, type ModelTrace } from '$lib/model/forward';
 import type { HcMixTrace, HcWriteTrace } from '$lib/model/hc';
 import { initWeights } from '$lib/model/init';
@@ -59,6 +59,9 @@ export const LLM_STAGE_TOGGLES: StageToggle[] = [
 	// Residual 默认关：它是"子层外面的骨架"（普通残差 / mHC），先把 Attention 与 MoE
 	// 两条主线看完再打开它。R1 / V4 / V4.1 都有（plain / mhc），V4.1 是 Single-Pass 变体。
 	{ id: 'residual', title: 'Residual', defaultOn: false },
+	// Engram 默认关：它是 V4.1 层 1 的"层输入流上的查表记忆"，先看完注意力主线再手动开。
+	// 只在 `cfg.engram_layer_ids` 非空的模型里显示（`+page.svelte` 按标记过滤）。
+	{ id: 'engram', title: 'Engram', defaultOn: false },
 	{ id: 'lm-head', title: 'LM Head', defaultOn: false }
 ];
 
@@ -678,7 +681,13 @@ export function buildLlmFlow(opts: LlmFlowOptions): LlmFlowResult {
 		model,
 		resolveAttn,
 		// `'auto'` = 按模型结构（R1 前 2 层 dense、其余 MoE；V4 全 MoE）
-		(l) => (opts.ffnId === 'auto' ? ffnIdFor(model, l) : opts.ffnId)
+		(l) => (opts.ffnId === 'auto' ? ffnIdFor(model, l) : opts.ffnId),
+		// V4.1 的 engram：`cfg.engram_layer_ids` 声明的层才解析（forward 不认识插件名，
+		// 解析器由这里注入——与 resolveAttn 同一模式）
+		(l) => {
+			const id = engramIdFor(model, l);
+			return id ? resolvePlugin(id) : null;
+		}
 	);
 
 	const layer = opts.layer ?? 0;
@@ -701,9 +710,31 @@ export function buildLlmFlow(opts: LlmFlowOptions): LlmFlowResult {
 	let ffnOutStep: string | null = null;
 
 	// 先各自建好步骤（FFN 的产出步骤 id 要在残差标签里引用，得先算出来），
-	// 再按真实顺序 push：embedding → attention → residual-attn → ffn → residual-ffn → lm-head
+	// 再按真实顺序 push：embedding → engram → attention → residual-attn → ffn → residual-ffn → lm-head
 	let attnOutput: StageOutput | null = null;
 	let ffnOutput: StageOutput | null = null;
+	/** engram（V4.1）：层输入流上的查表记忆注入——插在 attention 之前（真实在层循环开头） */
+	let engramOutput: StageOutput | null = null;
+	if (!off.has('engram')) {
+		const eid = engramIdFor(model, layer);
+		const et = lt.engram;
+		if (eid && et) {
+			const engram = resolvePlugin(eid);
+			const engramSteps = engram.steps(et, ctxFor(engram.weightKey));
+			engramOutput = {
+				stage: {
+					id: 'engram',
+					slot: 'engram',
+					scope: 'layer',
+					depth: 'L2',
+					title: 'Engram',
+					sub: engram.name,
+					desc: engram.desc
+				},
+				steps: engramSteps
+			};
+		}
+	}
 	if (!off.has('attention')) {
 		// 层级的阶段描述在运行时填上当前插件名——流程图因此永远显示真实插件，
 		// 而不是写死的名字。选了执行方式时也一并显示（`MLA · 矩阵吸收合并`）
@@ -769,6 +800,8 @@ export function buildLlmFlow(opts: LlmFlowOptions): LlmFlowResult {
 			)
 		});
 	}
+	// engram 在 attention 之前（真实：层输入流 → engram 注入 → pre-mix → 注意力）
+	if (engramOutput) outputs.push(engramOutput);
 	// 残差步骤拆在**真实位置**（buildFlow 会把同一阶段 id 的多个输出并成一个流程图节点）：
 	//   plain：attn → residual-attn → ffn → residual-ffn
 	//   mhc：mhc-gates-attn → mhc-pre-attn → attn → mhc-post-attn

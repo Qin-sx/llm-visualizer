@@ -25,6 +25,11 @@ export interface LayerTrace {
 	ffnId: string;
 	attention: SlotTrace;
 	ffn: SlotTrace;
+	/**
+	 * engram（V4.1）：层输入流上的查表记忆注入 trace（`cfg.engram_layer_ids` 声明的层才有）。
+	 * 输入 = 摊平的残差流（行 = (token, 流) 对），输出写回同一批流——真实挂在注意力之前的残差流上。
+	 */
+	engram?: SlotTrace;
 	/** 层输入 x（**未归一化**）——残差加回的那条"主残差流"本身（普通残差模型用） */
 	xIn?: Mat;
 	/** 注意力输出加回之后（`x + attn_out`） */
@@ -74,6 +79,8 @@ export interface ModelTrace {
 export type AttnResolver = (layer: number) => ResolvedPlugin;
 /** 逐层解析 FFN 插件 */
 export type FfnResolver = (layer: number) => string;
+/** 逐层解析 engram 插件（`cfg.engram_layer_ids` 声明的层才有；其余层 `null`） */
+export type EngramResolver = (layer: number) => ResolvedPlugin | null;
 
 /**
  * 注意力插槽用**解析后的插件**（语义 × 实现）——这样 `forward` 不用关心
@@ -83,7 +90,8 @@ export function forward(
 	weights: Weights,
 	spec: ModelSpec,
 	resolveAttn: AttnResolver,
-	resolveFfn: FfnResolver = (l) => ffnIdFor(spec, l)
+	resolveFfn: FfnResolver = (l) => ffnIdFor(spec, l),
+	resolveEngram: EngramResolver = () => null
 ): ModelTrace {
 	const cfg = spec.cfg;
 
@@ -118,7 +126,29 @@ export function forward(
 		if (hc > 0 && streams) {
 			// ── mHC（V4）：子层外是 4 条并行流 ──
 			const hcW = weights.hc!.layers[l];
-			const streamsIn = streams;
+			// 层输入流：真实 V4.1 里 engram 也在注意力之前、在这条流上做记忆注入
+			//（`state.residual → engram → with_residual`，deepseek_v4.py:4061），
+			// 所以这里先注入 engram、再 pre-mix——`streamsIn` 语义 = "注意力子层的输入流"
+			let streamsIn = streams;
+			const engram = resolveEngram(l);
+			let engramTrace: SlotTrace | undefined;
+			if (engram && streams) {
+				// 摊平成 [S·hc, D]（行 = (token, 流) 对，流 0 的 S 行在前）——compute 的 Mat 签名只收 2D
+				const flat = streams.flatMap((r) => r);
+				const engramCtx: LayerCtx = {
+					layer: l,
+					cfg,
+					w: weights.slots[engram.weightKey]?.[l],
+					tokenIds,
+					...poolSide
+				};
+				engramTrace = engram.compute(flat, engramCtx);
+				const et = engramTrace; // const 收窄：闭包里别直接捕获 let（TS 会保守认为可能 undefined）
+				streams = Array.from(
+					{ length: hc },
+					(_, k) => et.out.slice(k * cfg.seq_len, (k + 1) * cfg.seq_len)
+				);
+			}
 			// Attention：pre 混合 → RMSNorm → 注意力 → post 写回
 			const attnMix = hcMix(streams, hcW.attn.fn, hcW.attn.base, hcW.attn.scale, hc, cfg.hc_sinkhorn_iters!, cfg.hc_eps!);
 			const attnCtx: LayerCtx = { layer: l, cfg, w: weights.slots[attn.weightKey]?.[l], tokenIds, ...poolSide };
@@ -142,6 +172,7 @@ export function forward(
 				ffnId,
 				attention: attnTrace,
 				ffn: ffnTrace,
+				engram: engramTrace,
 				mhc: { streamsIn, attnMix, attnWrite, streamsAfterAttn, ffnMix, ffnWrite, streamsAfterFfn: streams }
 			});
 			continue;
@@ -151,6 +182,15 @@ export function forward(
 		// 层输入：残差流本身。子层看的是它的归一化版，加回的是它原样——
 		// 所以"残差加回"是 `x + sublayer(rmsNorm(x))`，不是 `norm(x) + sublayer(...)`。
 		const xIn = x;
+
+		// ── engram（V4.1）：残差流上的查表记忆注入（R1 无声明层，不会触发）──
+		const engram = resolveEngram(l);
+		let engramTrace: SlotTrace | undefined;
+		if (engram) {
+			const engramCtx: LayerCtx = { layer: l, cfg, w: weights.slots[engram.weightKey]?.[l], ...poolSide };
+			engramTrace = engram.compute(x, engramCtx);
+			x = engramTrace.out;
+		}
 
 		// ── Attention（前置 RMSNorm + 残差）──────────────
 		const attnIn = rmsNorm(x);
@@ -175,6 +215,7 @@ export function forward(
 			ffnId,
 			attention: attnTrace,
 			ffn: ffnTrace,
+			engram: engramTrace,
 			xIn,
 			attnResidual,
 			ffnResidual
