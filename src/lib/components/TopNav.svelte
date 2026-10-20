@@ -1,0 +1,44 @@
+<script lang="ts">
+	import { base } from '$app/paths';
+
+	/**
+	 * 顶层板块切换：模型机制（主页面）/ 内核机制（FlashAttention 等执行调度）。
+	 *
+	 * 两个板块是**平级**的：主线讲「模型算什么」，内核讲「同一份数学在 GPU 上怎么算」。
+	 * 用导航切换而不是把 kernel 塞进「Attention 实现」下拉——否则主线的选择器会被
+	 * 分块大小、SRAM 预算这类 kernel 参数污染。
+	 */
+	let { active }: { active: 'model' | 'kernel' } = $props();
+</script>
+
+<nav class="topnav">
+	<a class="tab" class:on={active === 'model'} href={base + '/'}>模型机制</a>
+	<a class="tab" class:on={active === 'kernel'} href={base + '/kernel/'}>内核机制</a>
+</nav>
+
+<style>
+	.topnav {
+		display: inline-flex;
+		padding: 2px;
+		border: 1px solid #e2e8f0;
+		border-radius: 999px;
+		background: #f8fafc;
+	}
+	.tab {
+		padding: 0.24rem 0.7rem;
+		border-radius: 999px;
+		font-size: 0.74rem;
+		color: #64748b;
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	.tab:hover {
+		color: #4338ca;
+	}
+	.tab.on {
+		background: #ffffff;
+		color: #3730a3;
+		font-weight: 600;
+		box-shadow: 0 1px 2px rgb(15 23 42 / 0.08);
+	}
+</style>

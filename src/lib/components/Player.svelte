@@ -12,6 +12,7 @@
 		progress,
 		stepIndex,
 		stepCount,
+		stepLabel,
 		speed,
 		onToggle,
 		onPrev,
@@ -24,6 +25,8 @@
 		progress: number;
 		stepIndex: number;
 		stepCount: number;
+		/** 覆盖「第 N / M 步」的读数（内核页显示循环坐标，不显示步数） */
+		stepLabel?: string;
 		speed: number;
 		onToggle: () => void;
 		onPrev: () => void;
@@ -42,7 +45,9 @@
 	<button class="btn primary" onclick={onToggle}>{playing ? '⏸ 暂停' : '▶ 播放整体流程'}</button>
 	<button class="btn" onclick={onNext} title="下一步">⏩</button>
 
-	<span class="step">第 <b>{stepIndex + 1}</b> / {stepCount} 步</span>
+	<span class="step">
+		{#if stepLabel}{stepLabel}{:else}第 <b>{stepIndex + 1}</b> / {stepCount} 步{/if}
+	</span>
 
 	<div class="track">
 		<input

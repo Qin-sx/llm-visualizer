@@ -1,7 +1,8 @@
 # LLM Visualizer
 
 可插拔地拆解大模型的**注意力**与 **MoE** 内部机制 —— 按代表模型（DeepSeek R1 / V4-Flash）的
-结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看。
+结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看；另一条线是**内核机制**，
+看同一份 softmax 在 GPU 上怎么被分块执行（FlashAttention）。
 
 > 讲的是**机制**，不是知识：维度按所选模型的结构等比缩小，权重是固定 seed 的随机值。
 
@@ -39,6 +40,11 @@
 - **每步的数据流图**：分层 DAG，高亮本步正在算的节点
 - **KV Cache 视图**：缓存里到底躺着什么，并与 MHA 的缓存体积对比
 - **播放器**：播放 / 暂停 / 单步 / 拖动 / 变速
+- **内核机制（`/kernel/`）**：FlashAttention 的**循环**（FA1：KV 外层 / Q 内层）、分块调度、
+  online softmax、mask 的两种粒度（整块 skip vs 元素级 mask）与 HBM 访问量账本。
+  页面没有「第 N 步」：顶部是 KV / Q / 阶段三条循环进度，每个阶段有自己的微动画
+  （矩阵乘 / 掩码 / 求行最大值 / S−m̃→exp 链 / P̃V 乘法 / 逐行缩放 + 相加 / 整块跳过 / 归一化）。它**不是**「Attention 实现」下拉里的一个选项——
+  语义（算什么）与调度（怎么算）分成两个平级板块
 
 ### V4 的三档混合注意力
 
@@ -47,6 +53,16 @@
 三类层完全同构——滑窗 KV 与压缩 KV 进的是**同一个 softmax**。
 压缩条目不是简单平均，而是 `W_gate` 学出来的加权平均；`attn_sink`、K = V 共用、
 输出做逆 RoPE、分组低秩输出投影这些细节也都在页面上。
+
+### 内核机制：FlashAttention
+
+`/kernel/` 与主页面平级（顶栏「模型机制 / 内核机制」）。当前实现 **FA1 的循环**：
+**KV 块外层、Q 块内层**——K/V 每列载入一次，Q/Õ 每个内层重读；整块在因果线右侧时先 `skip`
+（块级 mask，连乘都不做），对角线块才在算完 S 后逐元素 `mask`。全部循环结束后统一
+`O = Õ/ℓ`。max 阶段单独演 `m̃ = rowmax(S)` 与 `m′ = max(m, m̃)`，底部累加器会停在这个中间态；
+页面能调块大小、开关因果，用「重播本阶段（本块 load-q → update）/ 重播本页（只播当前阶段）/ 下一个 Q / 下一个 KV」按循环跳转，
+并实时对账 FA1 的 HBM 账本（短序列下它反而更贵，长序列才省；FA2 接口已预留）。
+数学结果与朴素实现逐元素一致。
 
 ## 目录结构
 
@@ -57,11 +73,12 @@ src/lib/
                ffn-moe/{dense-ffn,deepseek-moe}；attention/hybrid.ts 是 V4 三类层共用的核心
   stages/      阶段（流程里的一个环节）：embedding、lm-head
   flows/       流程：llm（Embedding → Attention → FFN/MoE → LM Head）
+  kernels/     内核机制：flash.ts（分块数学）+ program.ts（循环 / 游标 / 播放器）
   model/       参考模型：代表模型配置、随机权重、前向
   components/  渲染层：12 种张量视图（矩阵乘 / 掩码 / 拼接 / 变换 / 加权求和 / 查表 / 缓存
                以及 shape / row / matrix / tiles / bars），不认识视图来自哪个算子
   overlays/    并行 / 量化标注（只留接口，尚未实现）
-src/routes/    页面：主页面 + licenses（第三方许可清单）
+src/routes/    页面：主页面（模型机制）+ kernel（内核机制）+ licenses
 scripts/verify.ts   端到端校验
 ```
 

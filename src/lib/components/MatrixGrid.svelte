@@ -38,6 +38,7 @@
 		rowLabels,
 		rowLabelParts,
 		rowLabelPartHighlight,
+		highlightBox,
 		onCellClick
 	}: {
 		/** null 表示该格尚未算出 */
@@ -183,6 +184,13 @@
 		 * 另一块矩阵"（如 `-sape` 页窗口槽位打分逐行填时，源矩阵上被拷贝的那一段行）。
 		 */
 		scanRows?: [number, number] | null;
+		/**
+		 * 框出一个**矩形块**：[r0, c0, r1, c1]（闭区间）。
+		 *
+		 * 与 `highlightRows` / `highlightCols` 的区别：那两个是"整行 / 整列参与这一步"，
+		 * 画出来是一个十字；这里是"矩阵里的一块"，只画一个框——分块调度页用它标当前块。
+		 */
+		highlightBox?: [number, number, number, number];
 		onCellClick?: (i: number, j: number) => void;
 	} = $props();
 
@@ -411,6 +419,32 @@
 			{/if}
 		{/each}
 	{/each}
+
+	<!-- 矩形块框：只框"矩阵里的一块"（分块调度页的当前块） -->
+	{#if highlightBox}
+		{@const [r0, c0, r1, c1] = highlightBox}
+		<rect
+			x={c0 * cellSize}
+			y={r0 * cellSize}
+			width={(c1 - c0 + 1) * cellSize}
+			height={(r1 - r0 + 1) * cellSize}
+			fill="#4f46e5"
+			opacity="0.1"
+			pointer-events="none"
+			data-highlight-box="1"
+		/>
+		<rect
+			x={c0 * cellSize}
+			y={r0 * cellSize}
+			width={(c1 - c0 + 1) * cellSize}
+			height={(r1 - r0 + 1) * cellSize}
+			fill="none"
+			stroke="#4f46e5"
+			stroke-width="2.5"
+			pointer-events="none"
+			data-highlight-box="1"
+		/>
+	{/if}
 
 	<!-- 分组框：浅色虚线（在其它高亮**下面**，所以先画）——"这一段是滑窗、那一段是压缩" -->
 	{#each bands ?? [] as b (b.axis + ':' + b.from + '-' + b.to + ':' + b.tone)}
