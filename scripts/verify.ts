@@ -3838,6 +3838,11 @@ console.log('\n[内核机制：FlashAttention]');
 					`(${i},${j})：求完 m′ 先算 P̃，再算 P̃V`
 				);
 				assert(kinds.includes('pv'), `(${i},${j})：P̃V 是独立阶段`);
+				assert(kinds.includes('lsum'), `(${i},${j})：ℓ̃ = rowsum(P̃) 是独立阶段`);
+				assert(
+					kinds.indexOf('lsum') > kinds.indexOf('exp') && kinds.indexOf('lsum') < kinds.indexOf('pv'),
+					`(${i},${j})：先算 P̃，再逐列加行和 ℓ̃，再算 P̃V`
+				);
 				assert(
 					kinds.indexOf('pv') > kinds.indexOf('exp') && kinds.indexOf('pv') < kinds.indexOf('update'),
 					`(${i},${j})：P̃ 之后算 P̃V，再做 online 更新`
@@ -3852,6 +3857,38 @@ console.log('\n[内核机制：FlashAttention]');
 	assert(
 		[...program.masked].sort().join(',') === '0:0,1:1,2:2,3:3',
 		`只有对角线块需要 mask（${[...program.masked].sort().join(',')}）`
+	);
+
+	// lsum 页只对真正算的块出现：10 个块各一页；跳过的块没有
+	const lsumPhases = phases.filter((p) => p.kind === 'lsum');
+	assert(
+		lsumPhases.length === program.processed.size,
+		`每个要算的块都有一页 ℓ̃（${lsumPhases.length} 页 / ${program.processed.size} 块）`
+	);
+	assert(
+		lsumPhases.every((p) => p.q !== null && p.kv !== null && p.blockIndex !== null),
+		'ℓ̃ 页都带着当前 Q 块 / KV 块 / 块下标（页面据此取 P̃ 与 ℓ̃）'
+	);
+	// 逐列累加：4 列 1600ms、8 列 2560ms（块大小可调）
+	assert(
+		lsumPhases.every((p) => {
+			const b = t.blocks[p.blockIndex as number];
+			const cols = b.k1 - b.k0;
+			return p.durationMs === Math.max(1600, cols * 320);
+		}),
+		'ℓ̃ 页的时长按列数算（每列一个节拍，至少 1600ms）'
+	);
+	// 页面逐列累加的恒等式：加完最后一列 = ℓ̃
+	let worstRowSum = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			const s = b.P[r].reduce((a, v) => a + v, 0);
+			worstRowSum = Math.max(worstRowSum, Math.abs(s - b.lTilde[r]));
+		}
+	}
+	assert(
+		worstRowSum < 1e-12,
+		`ℓ̃ 就是 P̃ 的逐行和（逐列累加的终点，最大偏差 ${worstRowSum.toExponential(1)}）`
 	);
 
 	// 归一化在**所有** Q/KV 循环之后，且只有一次
