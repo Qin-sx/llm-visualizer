@@ -18,7 +18,7 @@
 	 * **代表模型**：注意力与 FFN 都按层定下来，所以 UI 上不是"自由组合插件"，
 	 * 而是"选一个代表模型 + 选一层"。非法组合（如 MLA 配 V4）因此根本不存在。
 	 */
-	let modelId = $state('v4.1-flash');
+	let modelId = $state('qwen3.8');
 	const model = $derived(getModel(modelId));
 	const layerList = $derived(Array.from({ length: model.cfg.num_layers }, (_, i) => i));
 	/**
@@ -218,7 +218,7 @@
 						</span>
 					{/if}
 					<button
-						class="layer-chip"
+						class={`layer-chip${model.layerTones?.[l] ? ` tone-${model.layerTones[l]}` : ''}`}
 						class:active={layer === l}
 						class:moe={layerKind(model.cfg, l) === 'moe'}
 						title={`第 ${l + 1} 层：${attnNameOf(l)}`}
@@ -410,6 +410,17 @@
 		opacity: 0.8;
 	}
 	.layer-chip.moe {
+		background: #fdf4ff;
+		border-color: #f5d0fe;
+		color: #a21caf;
+	}
+	/* 检视层层 chip 的注意力类型色调（`ModelSpec.layerTones`，如 Qwen3.8 的 GDN 蓝 / GAttn 紫） */
+	.layer-chip.tone-blue {
+		background: #eff6ff;
+		border-color: #bfdbfe;
+		color: #1d4ed8;
+	}
+	.layer-chip.tone-purple {
 		background: #fdf4ff;
 		border-color: #f5d0fe;
 		color: #a21caf;

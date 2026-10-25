@@ -90,7 +90,7 @@
 					<div class="head">
 						<span class="nm">{term.name}</span>
 						<span class="sz">[{term.shape.join(' × ')}]</span>
-						{#if hasWeights}<span class="w">× {fmtW(wOf(j, currentRow))}</span>{/if}
+						{#if hasWeights && wOf(j, currentRow) !== 1}<span class="w">× {fmtW(wOf(j, currentRow))}</span>{/if}
 					</div>
 					<div class="real">{realLabel(term) ?? '\u00a0'}</div>
 					<div class="src"><Emph text={term.label ?? '\u00a0'} /></div>
@@ -193,7 +193,7 @@
 			<div class="detail-title">第 {currentRow} 行：</div>
 			{#each view.terms as term, j (term.name)}
 				<ValueRow
-					title={hasWeights ? `${term.name} × ${fmtW(wOf(j, currentRow))}` : term.name}
+					title={hasWeights && wOf(j, currentRow) !== 1 ? `${term.name} × ${fmtW(wOf(j, currentRow))}` : term.name}
 					data={term.data?.[currentRow] ?? []}
 				/>
 			{/each}

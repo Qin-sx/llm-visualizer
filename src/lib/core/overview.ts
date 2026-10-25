@@ -85,18 +85,27 @@ export function buildOverviewItems(steps: Step[]): OverviewItem[] {
 		let parallel = 1;
 		/** 当前节点的来源行（并行的 ×N 只统计**同行**的分支——不同行的并行是另一回事） */
 		let nodeRow: number | undefined;
+		/** 当前节点的来源动画阶段（同 `phase` 才算同一并行分支；不同 phase = 链内先后，不计 ×N） */
+		let nodePhase: number | undefined;
 
 		for (const t of anim) {
 			const before: OverviewItem | null = node;
 			// 并行行（一个 token 同时过多个专家）：只让第一个视图出节点，其余只计数。
 			// 必须同行才算：`-indexer-w` 里矩阵乘（row 1）之后的两个 ewise（row 2、parallel）
 			// 是它们自己的并行分支，不能算到矩阵乘头上。
-			if (t.parallel && node && t.row === nodeRow) {
+			if (t.parallel && node && t.row === nodeRow && (t.phase ?? 0) === nodePhase) {
 				parallel++;
 				continue;
 			}
 			switch (t.kind) {
 				case 'matmul': {
+					node = { kind: 'matmul', id: `${step.id}:${t.name}`, stepId: step.id, a: t.a, b: t.b, out: t.out };
+					break;
+				}
+				case 'ewise': {
+					// 逐元素二元运算（如 `v_t − p_t → e_t`）：a/b/out 都是具名操作数，
+					// 与 matmul 同构，总览直接画成"a 与 b → out"（以前ewise
+					// 只能靠 `overview` 声明出节点，单独成步时会整段消失）
 					node = { kind: 'matmul', id: `${step.id}:${t.name}`, stepId: step.id, a: t.a, b: t.b, out: t.out };
 					break;
 				}
@@ -158,11 +167,39 @@ export function buildOverviewItems(steps: Step[]): OverviewItem[] {
 					};
 					break;
 				}
+				case 'loop': {
+					// 状态循环：常驻 S 就地更新（update 模式）或输入条 → 结果行（pred / err 模式）。
+					// 总览画成"状态循环: k_t → p_t" / "v_t → e_t" / "S → S"
+					ops.push('状态循环');
+					const first = t.rounds[0];
+					const mkRef = (name: string | undefined, len: number | undefined, data?: number[]) =>
+						name ? { name, shape: [1, len ?? 1], data: data ? [data] : undefined } : undefined;
+					const input =
+						t.state ??
+						(first ? mkRef(first.inputs[0]?.name, first.inputs[0]?.data.length, first.inputs[0]?.data) : undefined);
+					const output =
+						t.state ??
+						(first?.result ? mkRef(first.result.name, first.result.data.length, first.result.data) : input);
+					if (input) {
+						node = {
+							kind: 'unary',
+							id: `${step.id}:${t.name}`,
+							stepId: step.id,
+							input,
+							output: output ?? input,
+							ops: [...ops]
+						};
+					}
+					break;
+				}
 				default:
 					break;
 			}
 			// 这一步的 switch 换过节点的话，记下它的行（供并行的同行判断）
-			if (node !== before) nodeRow = t.row;
+			if (node !== before) {
+				nodeRow = t.row;
+				nodePhase = t.phase ?? 0;
+			}
 		}
 
 		// 上面只处理"自带具名操作数"的视图。`matrix` / `row` / `bars` / `ewise` 这几类没有
@@ -247,7 +284,7 @@ function synthRef(t: TensorView): MatRef | null {
 export function matRefsOf(t: TensorView): MatRef[] {
 	switch (t.kind) {
 		case 'matmul':
-			return [t.a, t.b, t.out];
+			return [t.a, t.b, t.out, ...(t.bPre ? [t.bPre.input] : [])];
 		case 'ewise':
 			return [t.a, t.b, t.out];
 		case 'transform':
@@ -263,6 +300,9 @@ export function matRefsOf(t: TensorView): MatRef[] {
 			return [...t.terms, ...(t.termSide ?? []), t.result, ...(t.then ? [...t.then.terms, t.then.result] : [])];
 		case 'lookup':
 			return [t.table, t.result];
+		case 'loop':
+			// 常驻 S（update 模式才有；pred / err 的输入条与结果不是 MatRef，不参与计数）
+			return t.state ? [t.state] : [];
 		default:
 			// `kvcache` 等没有矩阵引用的视图：不用解析步骤号占位符
 			return [];

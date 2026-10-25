@@ -30,6 +30,8 @@
 		highlightColProgress,
 		highlightColRatio,
 		highlightColSteps,
+		highlightRowGroups,
+		highlightRowProgress,
 		busyCol: busyColProp,
 		busyRows,
 		scanRows,
@@ -131,6 +133,13 @@
 		/** `highlightColRatio` 段内取整的步数（= 行标记的行数）。 */
 		highlightColSteps?: number;
 		/**
+		 * 高亮行组**逐组出现**：行下标组的有序列表，随 `highlightRowProgress` 只框
+		 * **当前那一组**、逐组下移（不累计）——结果按组堆叠、方框跟循环走。
+		 */
+		highlightRowGroups?: number[][];
+		/** 0..1：`highlightRowGroups` 的推进进度。 */
+		highlightRowProgress?: number;
+		/**
 		 * 正在累加的那一列（整列加淡底）。
 		 *
 		 * 不传就按 `reveal` + `revealOrder` 自己推（`matrix` 视图走这条路）；
@@ -212,6 +221,20 @@
 							highlightColGroups.length,
 							Math.max(0, Math.ceil(highlightColProgress * highlightColGroups.length - 1e-9))
 						)
+	);
+	/**
+	 * 高亮行组逐组出现的进度：**只框当前那一组**（不累计）——"结果按组堆叠、
+	 * 方框跟着循环逐组下移"（如 GDN 快照栈：一组 2 行 = 一个 token 的 S）。
+	 */
+	const rowGroupIdx = $derived(
+		!highlightRowGroups
+			? -1
+			: highlightRowProgress === undefined
+				? -1
+				: Math.min(
+						highlightRowGroups.length - 1,
+						Math.max(0, Math.ceil(highlightRowProgress * highlightRowGroups.length - 1e-9) - 1)
+					)
 	);
 	/**
 	 * 已经揭示了几格。
@@ -550,6 +573,36 @@
 				{/if}
 			{/each}
 		</g>
+	{/if}
+
+	<!-- 高亮行组：只框当前那一组、随动画逐组下移（如 GDN 快照栈的一组 2 行） -->
+	{#if highlightRowGroups && rowGroupIdx >= 0}
+		{@const cur = highlightRowGroups[rowGroupIdx]}
+		{@const rs = [...cur].sort((a, b) => a - b)}
+		{#if rs.length}
+			<g data-highlight-row-groups="1">
+				<rect
+					x="0"
+					y={rs[0] * cellSize}
+					width={w}
+					height={(rs[rs.length - 1] - rs[0] + 1) * cellSize}
+					fill="#f59e0b"
+					opacity="0.14"
+					pointer-events="none"
+				/>
+				<rect
+					x="0"
+					y={rs[0] * cellSize}
+					width={w}
+					height={(rs[rs.length - 1] - rs[0] + 1) * cellSize}
+					fill="none"
+					stroke="#f59e0b"
+					stroke-width="2.5"
+					pointer-events="none"
+					data-highlight-rows="1"
+				/>
+			</g>
+		{/if}
 	{/if}
 
 	<!-- 当前正在算的那一格 -->
