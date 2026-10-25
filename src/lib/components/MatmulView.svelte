@@ -22,6 +22,7 @@
 	import MatrixGrid from './MatrixGrid.svelte';
 	import { realLabel } from './realShape';
 	import Emph from './Emph.svelte';
+	import Formula from './Formula.svelte';
 
 	let {
 		view,
@@ -52,6 +53,42 @@
 	const aData = $derived(view.a.data ?? []);
 	const bData = $derived(view.b.data ?? []);
 	const outData = $derived(view.out.data ?? []);
+
+	// ── `bPre`（B 的前置链，如衰减 S_{t−1} →×α→ S̃）：动画拆两段 ──
+	// 先按 `phaseCells` 的格数比例揭示 B（衰减段），再揭示 C（主 matmul 段）。
+	const [decayCells, mmCells] = $derived(
+		view.kind === 'matmul' && view.bPre ? phaseCells(view) : [0, 0]
+	);
+	const mmProgress = $derived(
+		decayCells > 0
+			? Math.min(1, Math.max(0, (progress * (decayCells + mmCells) - decayCells) / mmCells))
+			: progress
+	);
+	const decayProgress = $derived(
+		decayCells > 0 ? Math.min(1, (progress * (decayCells + mmCells)) / decayCells) : 0
+	);
+	/** B 的前置链里 `b` 的逐格揭示（像 transform 的 output：每格 = input × op 后出现） */
+	const bDisplay = $derived.by(() => {
+		if (!decayCells) return bData;
+		const bCols = bData[0]?.length ?? 1;
+		const d: (number | null)[][] = bData.map((row) => row.map(() => null));
+		const n = Math.min(decayCells, Math.round(decayProgress * decayCells));
+		for (let m = 0; m < n; m++) {
+			d[Math.floor(m / bCols)][m % bCols] = bData[Math.floor(m / bCols)][m % bCols];
+		}
+		return d;
+	});
+	/** B 格链里的 `b` 块（S̃）——量它的位置，把 C（p_t）也推到它正下方 */
+	let bslotEl = $state<HTMLElement | undefined>();
+	let sOff = $state(0);
+	$effect(() => {
+		if (bslotEl) sOff = bslotEl.offsetLeft;
+	});
+	/** A 格（k_tᵀ）相对 B 格起点（S_{t−1}）的水平差——把 A 也推到 S_{t−1} 正下方 */
+	let aOff = $state(0);
+	$effect(() => {
+		if (cellWEl && cellXEl) aOff = cellWEl.offsetLeft - cellXEl.offsetLeft;
+	});
 
 	const rows = $derived(outData.length);
 	const cols = $derived(outData[0]?.length ?? 0);
@@ -106,17 +143,37 @@
 	// 一组 4 个 token 的同一列是"一起算、加起来得到那一条"的，一格一格点会把整段播放
 	// 拖得很慢也看不出组的概念。结果 `v̄` 的 `groupRows` 换算式
 	// 正好是每 4 格出 1 格，和这里的整列 chunk 严格同步。
-	// 有 `then` 时用**第一段进度** `p1`（第二段是加回，out 已全揭示）。
+	// 有 `then` 时用**第一段进度** `p1`（第二段是加回，out 已全揭示）；
+	// 有 `bPre` 时用衰减段的 `mmProgress`（B 链先逐格揭示）。
+	const effP = $derived(hasThen ? p1 : mmProgress);
 	const revealed = $derived(
 		groupRows > 0
-			? Math.min(cells.length, Math.round((p1 * cells.length) / groupRows) * groupRows)
-			: Math.min(cells.length, Math.round(p1 * cells.length))
+			? Math.min(cells.length, Math.round((effP * cells.length) / groupRows) * groupRows)
+			: Math.min(cells.length, Math.round(effP * cells.length))
 	);
 	const currentIdx = $derived(Math.min(cells.length - 1, revealed));
 	const current = $derived(cells[currentIdx] ?? [0, 0]);
 	const ci = $derived(current[0]);
 	const cj = $derived(current[1]);
 	const showTerms = $derived(progress > 0.01);
+	/**
+	 * 普通逐元素视图（`groupRows <= 0`，如 gdn-err 的 `v_t − p_t`）的单格结果：
+	 * `out[i][j] = a[i][j] op b[i][j]`。池化视图（`groupRows > 0`）另有整组累加，不走这里。
+	 */
+	const opVal = $derived.by(() => {
+		if (view.kind !== 'ewise') return null;
+		const a = aData[ci]?.[aJ(cj)];
+		const b = bData[ci]?.[cj];
+		if (a == null || b == null) return null;
+		switch (view.op) {
+			case '−':
+				return a - b;
+			case '+':
+				return a + b;
+			default:
+				return a * b; // '⊙' 与未声明 op 的逐元素默认
+		}
+	});
 
 	/**
 	 * 逐组揭示时"**正在算的那一组**"的行区间——框跟着动画走（第 1 组算完就挪到第 2 组），
@@ -308,64 +365,106 @@
 		顶出整行；`fillWidth` 那两页还靠内容宽度反推格子，撑大后格子会缩到下限。
 	-->
 	<div class="matrices" class:then={hasThen} style={compact ? null : `--cap:${cap}px;--last:1fr`}>
-		<div class="cell-info">
-			<div class="counter">
-				{#if hasThen && p2 > 0 && p2 < 1}
-					已加 <b>{doneRows2}</b> / {rows} 行
-				{:else if compact}
-					<b>{revealed}</b>/{cells.length} 格
+	<div class="cell-info">
+		<div class="counter">
+			{#if hasThen && p2 > 0 && p2 < 1}
+				已加 <b>{doneRows2}</b> / {rows} 行
+			{:else if compact}
+				<b>{revealed}</b>/{cells.length} 格
+			{:else}
+				已算出 <b>{revealed}</b> / {cells.length} 个元素
+			{/if}
+		</div>
+		<div class="now">
+			正在算 <b>{view.out.name}[{ci}][{cj}]</b>
+		</div>
+		{#if !compact}
+			<div class="legend">
+				{#if ewise}
+					<!-- 逐元素：两个操作数取的是**同一个格子**（a 只有 1 列时广播到 b 的列）；
+					     池化（按列归约）沿用 ×，普通逐元素用视图自己声明的 op（如 −） -->
+					<i class="sw row"></i>{view.a.name}[{ci}][{aJ(cj)}] {groupRows > 0 ? '×' : opSym} {view.b.name}[{ci}][{cj}]
 				{:else}
-					已算出 <b>{revealed}</b> / {cells.length} 个元素
+					<i class="sw row"></i>A 的第 {ci} 行
+					<i class="sw col"></i>B 的第 {cj} 列
 				{/if}
 			</div>
-			<div class="now">
-				正在算 <b>{view.out.name}[{ci}][{cj}]</b>
-			</div>
-			{#if !compact}
-				<div class="legend">
-					{#if ewise}
-						<!-- 逐元素：两个操作数取的是**同一个格子**，不是"一行 × 一列"；
-						     a 只有 1 列时广播（gate [16×1] ⊙ v [16×8]） -->
-						<i class="sw row"></i>{view.a.name}[{ci}][{aJ(cj)}] × {view.b.name}[{ci}][{cj}]
-					{:else}
-						<i class="sw row"></i>A 的第 {ci} 行
-						<i class="sw col"></i>B 的第 {cj} 列
+		{/if}
+	</div>
+
+		<div class="cell-w" bind:this={cellWEl}>
+			{#if view.kind === 'matmul' && view.bPre}
+				<!-- `bPre`：B 格显示前置链（S_{t−1} →×α→ S̃）；S̃ 在链右端，
+				     量它的位置把 C（p_t）也推到 S̃ 正下方（见 cell-q 的 margin-left） -->
+				<div class="bchain">
+					{@render matBlock({ ref: view.bPre.input, data: view.bPre.input.data ?? [] })}
+					{#if view.bPre.op || view.bPre.opFormula}
+						<div class="bop">
+							{#if view.bPre.opFormula}
+								<Formula tex={view.bPre.opFormula} />
+							{:else}
+								{view.bPre.op}
+							{/if}
+						</div>
 					{/if}
+					<div class="bslot" bind:this={bslotEl}>
+						{@render matBlock({ ref: view.b, data: bDisplay, hlCol: cj })}
+					</div>
 				</div>
+			{:else if view.kind === 'matmul' && view.hideB}
+				<!-- `hideB`：B 的数据由同一页其他视图显示（如衰减 transform 的输出 S̃），
+				     这里只留一个"引用"标签（名字 + 形状 + 来源），不重画矩阵 -->
+				<div
+					class="mblock ref"
+					data-handoff={view.b.handoffId}
+					data-handoff-name={view.b.name}
+				>
+					<div class="head">
+						<span class="mname">{view.b.name}</span>
+						<span class="msize">[{view.b.shape.join(' × ')}]</span>
+					</div>
+					<div class="real">{realLabel(view.b) ?? '\u00a0'}</div>
+					<div class="src"><Emph text={view.b.label ?? '\u00a0'} /></div>
+					<div class="bref">← 同一份（见左侧 / 上一块）</div>
+				</div>
+			{:else}
+				{@render matBlock(
+					ewise
+						? { ref: view.b, data: bData, hlCell: current, hlRows: activeGroupRows ?? undefined }
+						: { ref: view.b, data: bData, hlCol: cj }
+				)}
 			{/if}
 		</div>
 
-		<div class="cell-w" bind:this={cellWEl}>
-			{@render matBlock(
-				ewise
-					? { ref: view.b, data: bData, hlCell: current, hlRows: activeGroupRows ?? undefined }
-					: { ref: view.b, data: bData, hlCol: cj }
-			)}
-		</div>
-
 		<div class="cell-x" bind:this={cellXEl}>
-			{@render matBlock(
-				ewise
-					? { ref: view.a, data: aData, hlCell: k <= 1 ? [ci, 0] : current, hlRows: activeGroupRows ?? undefined }
-					: { ref: view.a, data: aData, hlRow: ci }
-			)}
+			<!-- `bPre` 时把 A（k_tᵀ）平移对齐 B 链的 S_{t−1}（transform 不影响布局宽，不会自激） -->
+			<div style={view.kind === 'matmul' && view.bPre && aOff ? `transform:translateX(${aOff}px)` : null}>
+				{@render matBlock(
+					ewise
+						? { ref: view.a, data: aData, hlCell: k <= 1 ? [ci, 0] : current, hlRows: activeGroupRows ?? undefined }
+						: { ref: view.a, data: aData, hlRow: ci }
+				)}
+			</div>
 		</div>
 
 		<div class="cell-q">
-			{@render matBlock({
-				ref: view.out,
-				data: outDisplay,
-				accent: true,
-				// 第二段（加回）时 out 已全揭示，改成逐行加框（和 term / result 同步）
-				hlRow: hasThen && p2 > 0 ? currentRow2 : undefined,
-				hlCell: hasThen && p2 > 0 ? null : current,
-				hlCols: view.highlightCols,
-				// 逐组揭示时框**正在算的那一组**（不写死）；别的场合沿用视图自己的 `highlightRows`
-				hlRows: activeGroupRows ?? (view.kind === 'ewise' ? view.highlightRows : undefined),
-				busyCol: colFirst ? cj : undefined,
-				// 淡底只盖"正在算的那一组"——不然另外几组也跟着变黄，像在加它们
-				busyRows: activeGroupRows ?? undefined
-			})}
+			<!-- `bPre` 时把 C（p_t）推到 B 链里 S̃ 的正下方（margin-left = S̃ 相对 B 格的偏移） -->
+			<div style={view.kind === 'matmul' && view.bPre ? `margin-left:${sOff}px` : null}>
+				{@render matBlock({
+					ref: view.out,
+					data: outDisplay,
+					accent: true,
+					// 第二段（加回）时 out 已全揭示，改成逐行加框（和 term / result 同步）
+					hlRow: hasThen && p2 > 0 ? currentRow2 : undefined,
+					hlCell: hasThen && p2 > 0 ? null : current,
+					hlCols: view.highlightCols,
+					// 逐组揭示时框**正在算的那一组**（不写死）；别的场合沿用视图自己的 `highlightRows`
+					hlRows: activeGroupRows ?? (view.kind === 'ewise' ? view.highlightRows : undefined),
+					busyCol: colFirst ? cj : undefined,
+					// 淡底只盖"正在算的那一组"——不然另外几组也跟着变黄，像在加它们
+					busyRows: activeGroupRows ?? undefined
+				})}
+			</div>
 		</div>
 
 		{#if hasThen && thenTerm && thenResult}
@@ -412,9 +511,9 @@
 	-->
 	{#if !(view.kind === 'ewise' && view.hideCalc)}
 	<div class="calc" style={!ewise && compact && gridW ? `max-width:${gridW}px` : ewise && rowW ? `width:${Math.min(rowW, 340)}px` : null}>
-		{#if ewise}
-			<!-- 4 个乘式排 2×2：一格一列（`repeat(4, 1fr)`）时每列只有 ~120px，乘式（nowrap）
-			     会溢出轨道压到邻居 -->
+		{#if ewise && groupRows > 0}
+			<!-- 池化逐元素（`w ⊙ v → v̄` 的"按列归约"）：4 个乘式排 2×2（一格一列
+			     `repeat(4, 1fr)` 时每列只有 ~120px，乘式 nowrap 会溢出轨道压到邻居） -->
 			<div
 				class="bulk"
 				style={`grid-template-columns:repeat(${Math.min(2, Math.max(1, activeChunkCells.length))}, minmax(0, 1fr))`}
@@ -441,6 +540,29 @@
 					<span class="eqop">→</span>
 					<b class="vbar">v̄[{chunkGroup}][{cj}]</b>
 				</div>
+			{/if}
+		{:else if ewise}
+			<!-- 普通逐元素（如 `v_t − p_t → e_t`）：单格算式，跟着动画走（没有按列归约，
+			     明细就是"正在算的这一格"本身的表达式；a 只有 1 列时广播） -->
+			<div class="eq">
+				<b>{view.out.name}[{ci}][{cj}]</b>
+				<span class="eqop">=</span>
+				{view.a.name}[{ci}][{aJ(cj)}]
+				<span class="eqop">{opSym}</span>
+				{view.b.name}[{ci}][{cj}]
+			</div>
+			{#if showTerms}
+				<div class="terms">
+					<span class="term">
+						<span class="tv">{fmt(aData[ci]?.[aJ(cj)])}</span>
+						<span class="tx">{opSym}</span>
+						<span class="tv">{fmt(bData[ci]?.[cj])}</span>
+					</span>
+					<span class="eqop">=</span>
+					<b class="sum">{fmt(opVal)}</b>
+				</div>
+			{:else}
+				<div class="hint">点上面的 ▶ 播放，逐格看每个数是怎么算出来的</div>
 			{/if}
 		{:else}
 			<div class="eq">
@@ -477,6 +599,8 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.8rem;
+		/* 统一 cell-w / cell-x 的 offsetParent（量"列1 宽 + gap"给 A 对齐 S_{t−1} 用） */
+		position: relative;
 	}
 	.bar {
 		display: flex;
@@ -547,6 +671,8 @@
 	}
 	.cell-w {
 		grid-area: 1 / 2;
+		/* `bPre` 时量 S̃ 相对本格的偏移（offsetLeft）需要定位祖先 */
+		position: relative;
 	}
 	.cell-x {
 		grid-area: 2 / 1;
@@ -640,6 +766,31 @@
 		color: #059669;
 		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 		margin-top: 0.15rem;
+	}
+	/* `hideB` 的引用块：B 的数据由同一页其他视图显示，这里只标名字/形状/来源（不重画矩阵） */
+	.bref {
+		font-size: 0.58rem;
+		color: #64748b;
+		margin-top: 0.15rem;
+		white-space: nowrap;
+	}
+	/* `bPre` 的 B 前置链：input →op→ b 横排在 B 格（S̃ 在链右端，cell-q 的 p_t 按它对齐） */
+	.bchain {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.bop {
+		font-size: 0.7rem;
+		color: #4338ca;
+		white-space: nowrap;
+		display: flex;
+		align-items: center;
+		gap: 0.1rem;
+	}
+	.bop::after {
+		content: '──▶';
+		color: #94a3b8;
 	}
 	.real {
 		font-size: 0.6rem;

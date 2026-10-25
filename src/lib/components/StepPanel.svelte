@@ -43,6 +43,23 @@
 	let raf = 0;
 	let lastTs = 0;
 
+	/**
+	 * 换步骤时**清掉本页的接管状态**。
+	 *
+	 * `{#key step.id}` 只重建模板，脚本级的 `localMode` / `localProgress` / `playing`
+	 * 是组件实例状态、会跨步骤残留——在 A 页点 ▶ 播放中跳去 B 页，B 会带着
+	 * "正在播 + 播到一半"挂载（循环页会从第 4 轮开始，很突兀）。步骤一变就从 0 开始。
+	 */
+	let lastStepId: string | undefined;
+	$effect(() => {
+		if (lastStepId === undefined || step.id !== lastStepId) {
+			lastStepId = step.id;
+			localMode = false;
+			playing = false;
+			localProgress = 0;
+		}
+	});
+
 	/** 有效进度：本页接管后用本地进度，否则跟随底部播放条 */
 	const eff = $derived(localMode ? localProgress : progress);
 
@@ -172,20 +189,22 @@
 			row?: number;
 			parallel: boolean;
 			vcenter: boolean;
+			noAlign: boolean;
 			noHsep: boolean;
-			cols: { group?: string; items: TensorView[] }[];
+			cols: { group?: string; phase?: number; chain?: number; items: TensorView[] }[];
 		}[] = [];
 		for (const t of step.tensors) {
 			let r = rows[rows.length - 1];
 			if (t.row === undefined || !r || r.row !== t.row) {
-				r = { row: t.row, parallel: !!t.parallel, vcenter: !!t.vcenter, noHsep: !!t.noHsep, cols: [] };
+				r = { row: t.row, parallel: !!t.parallel, vcenter: !!t.vcenter, noAlign: !!t.noAlign, noHsep: !!t.noHsep, cols: [] };
 				rows.push(r);
 			}
 			if (t.vcenter) r.vcenter = true;
+			if (t.noAlign) r.noAlign = true;
 			if (t.noHsep) r.noHsep = true;
 			let c = r.cols[r.cols.length - 1];
 			if (t.group === undefined || !c || c.group !== t.group) {
-				c = { group: t.group, items: [] };
+				c = { group: t.group, phase: t.phase, chain: t.chain, items: [] };
 				r.cols.push(c);
 			}
 			c.items.push(t);
@@ -197,6 +216,12 @@
 	 *  这时 `.hrow` 不再重复画 `→`（否则 `v̄ → RMSNorm ──▶ v̄~` 会冒出两个连续箭头）。 */
 	function hasLeadArrow(items: TensorView[]): boolean {
 		return items.some((t) => t.kind === 'transform' && !!t.hideInput);
+	}
+
+	/** 相邻两列是否**同一条链**（都显式标了 `chain` 且相同）——链内画 `→`、链间画虚线。
+	 *  缺省（都没标 `chain`）= 不是同一链 → 并行行按旧规则画虚线（现状不受影响）。 */
+	function sameChain(prev: { chain?: number }, cur: { chain?: number }): boolean {
+		return prev.chain !== undefined && prev.chain === cur.chain;
 	}
 
 	/**
@@ -375,6 +400,9 @@
 						return +(targetCenter - (bs[0].top + span / 2)).toFixed(2);
 					});
 				}
+				// `noAlign`：这行不参与"最后一块矩阵顶边对齐"，各自顶对齐（flex-start）——
+				// 循环视图内部是两行网格，被锚定会把整块推到很低。
+				if (layout[ri]?.noAlign) return cols.map(() => 0);
 				const anchors = blocks.map((bs) => (bs.length ? bs[bs.length - 1].top : null));
 				const real = anchors.filter((a): a is number => a !== null);
 				if (!real.length) return cols.map(() => 0);
@@ -534,12 +562,14 @@
 					<div class="hrow" class:parallel={r.parallel}>
 						{#each r.cols as c, ci (ci)}
 							{#if ci > 0}
-								{#if r.parallel && !r.noHsep}
+								{#if r.parallel && !r.noHsep && !sameChain(r.cols[ci - 1], c)}
 								<!--
 									并行分支之间画一条**浅色虚线**，而不是 `→`：这两块的运算是**各算各的**
 									（如分组输出投影的 `o^(0)` / `o^(1)`、MoE 里两个专家 E0 / E2），
 									只是并排放在一起，没有先后。标了 `noHsep` 的并行行（相关计算，如
 									`-sape` 的 s_overlap / s 同时加 ape 但汇向同一个窗口槽位打分）改画箭头。
+									**同一条链（`chain` 相同）的视图画箭头**——它们是链内的先后段
+									（如 gdn-qk 的 `q 投影 → q 的 RoPE`）；不同链的接缝画虚线。
 								-->
 									<span class="hsep" aria-hidden="true"></span>
 								{:else if hasLeadArrow(r.cols[ci].items)}

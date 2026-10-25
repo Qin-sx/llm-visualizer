@@ -60,6 +60,25 @@ export interface TensorViewBase {
 	 */
 	group?: string;
 	/**
+	 * **动画阶段**：同一 `row`、同一 `phase` 的 `parallel` / `sync` 视图共用一个动画单元；
+	 * 不同 `phase` 的并行视图**各自成单元**、按视图顺序先后播。
+	 *
+	 * 用于"同一行两条（或多条）链：链内先后、链间同步"的排布——如 gdn-qk：
+	 * Q/K 投影对（phase 0）先一起算，Q/K 的 RoPE 对（phase 1）再一起算，
+	 * 而 q 和 q_rope 依然横排相邻（同一行、同 `chain` 箭头相连）。
+	 *
+	 * 缺省 = 全 0：同一行的并行视图仍按旧规则合成**一个**单元（现状不受影响）。
+	 */
+	phase?: number;
+	/**
+	 * **分支链标识**：同一 `row` 内、相邻且 `chain` 相同的视图是**同一条链的先后段**
+	 * （中间画 `→`，如 `q 投影 → q 的 RoPE`）；`chain` 不同的相邻视图是**并行分支**
+	 * （中间画浅色虚线，如两条链的接缝处）。
+	 *
+	 * 缺省 = 都没有链：并行行仍按旧规则画虚线（现状不受影响）。
+	 */
+	chain?: number;
+	/**
 	 * 布局：同一 `row` 的多个视图是**并行分支**（如一个 token 同时过 top-k 个专家），
 	 * 而非先后流水线。区别有二：
 	 *   - 不画中间的 `→` 箭头；
@@ -73,6 +92,14 @@ export interface TensorViewBase {
 	 * 右边的窗口槽位打分要**垂直居中**在它们之间）。标在任一视图上对该行生效。
 	 */
 	vcenter?: boolean;
+	/**
+	 * 并排时**不参与**列对齐（跳过 StepPanel 的 ③"每列最后一块矩阵顶边对齐"）。
+	 *
+	 * 那个对齐按"最后一块矩阵"锚定，是为矩阵乘对（A/B/C 各一块、底部对齐）设计的；
+	 * 循环视图（`loop`）内部是两行网格，最后一块（结果行）被当成锚会把整块推到很低。
+	 * 标了它就各自顶对齐（flex-start），如 gdn-read 页：循环 + Y·W_o 左右并排。
+	 */
+	noAlign?: boolean;
 	/**
 	 * 并行行（`parallel`）里默认在列间画**浅色虚线**（表示"各算各的、完全无关"，如 MoE 的两个专家）。
 	 * 标了 `noHsep` 的行改成画 `→` 箭头——用于"并行但**相关**"的计算（如 `-sape` 页的
@@ -270,6 +297,16 @@ export interface MatrixView extends TensorViewBase {
 	/** `highlightColRatio` 段内取整的步数（= 行标记的行数，让列组节奏与选中行一一对应）。 */
 	highlightColSteps?: number;
 	/**
+	 * 高亮**行组逐组出现**（`highlightRowGroups` = 行下标组的有序列表）：随动画进度
+	 * 一个方框**只框当前那一组**、逐组下移（不累计）——用在"结果矩阵按组堆叠、
+	 * 跟着循环逐组读"的场合（如 GDN 快照栈：一组 2 行 = 一个 token 的 S）。
+	 *
+	 * 缺省 `highlightRowProgress` 时一次性全框；给了就按 `⌈进度 × 组数⌉` 取当前组。
+	 */
+	highlightRowGroups?: number[][];
+	/** 0..1：`highlightRowGroups` 的推进进度（通常 = 本视图的动画单元进度）。 */
+	highlightRowProgress?: number;
+	/**
 	 * 真实模型里的形状——让 `matrix` 视图也能标出"真实 size 是多少、缩小了几倍"，
 	 * 和 `matmul` / `transform` / `mask` 的注释行对齐（缺省不标）。
 	 *
@@ -377,6 +414,23 @@ export interface MatmulView extends TensorViewBase {
 	a: MatRef;
 	b: MatRef;
 	out: MatRef;
+	/**
+	 * **B 的"前置链"**（可选）：B 格显示一条小链 `input →op→ b`（如衰减 `S_{t−1} →×α→ S̃`）——
+	 * `b` 仍是真正的操作数（动画取 B 的列照常），只是 B 格的上游来源一起画出来。
+	 * 动画分两段：先揭示 `b`（从前置链逐格算出，像 transform 的 output 揭示）、再算 C。
+	 */
+	bPre?: {
+		op?: string;
+		/** op 的 KaTeX 数学版本（如 `\tilde S=\alpha_t S_{t-1}`） */
+		opFormula?: string;
+		input: MatRef;
+	};
+	/**
+	 * **B 块不渲染**：`b` 的数据由同一页其他视图显示（如衰减 transform 的输出 S̃），
+	 * matmul 只画 A 和 C——动画逻辑照常使用 `b` 的数据（取列、逐项相乘），只是不再画第二个矩阵块。
+	 * 对应 transform 的 `hideInput`（输入由同行其他块显示，不重画；`verify` 有同款豁免）。
+	 */
+	hideB?: boolean;
 	/** 默认聚焦的输出元素 [i, j] */
 	focus?: [number, number];
 	/**
@@ -539,6 +593,15 @@ export interface TransformView extends TensorViewBase {
 	};
 	/** 运算名，如 'softmax' */
 	op: string;
+	/**
+	 * 运算名的 **KaTeX 数学版本**（可选）：给了它就用数学排版渲染运算名
+	 * （如 `\alpha_t=\exp(-\exp(A_{\log})\cdot\operatorname{softplus}(a_t+b_{\mathrm{dt}}))`），
+	 * 否则显示 `op` 的纯文本（如 'softmax' / 'RoPE'）。
+	 *
+	 * 用于"运算名是公式、想渲染成数学"的场合——纯文本 LaTeX 源码样式（`e^{A_log}`）看着
+	 * 像"没渲染出来"（用户 2026-10-19 反馈 gdn-gates 的 α 门公式）。
+	 */
+	opFormula?: string;
 	/**
 	 * 在**输入与输出**矩阵上框出这几列（整列加底色 + 外框）。
 	 *
@@ -759,6 +822,66 @@ export interface KvCacheView extends TensorViewBase {
 	note?: string;
 }
 
+/** 状态循环里的一轮（一个 token）：输入条 + 可选瞬态矩阵 + 结果行 */
+export interface LoopRound {
+	/**
+	 * 本轮输入条（1×k 行，**常显**作当前轮的上下文，随轮切换数据）：
+	 * 如 pred 的 k_t、err 的 v_t / p_t、update 的 e_t / k_t。
+	 */
+	inputs: { name: string; data: number[]; tone?: 'input' | 'weight' }[];
+	/**
+	 * 本轮**源矩阵** [qk × vd]（瞬态的来源，常显）：如 pred 的 S_{t−1}。
+	 * 有它时瞬态是"源 ×门控 逐格衰减"出来的（衰减链 `S_{t−1} →×α→ S̃`）。
+	 */
+	source?: { name: string; data: number[][] };
+	/** 源 → 瞬态 的运算（KaTeX），如 pred 的 `\tilde S=\alpha_t S_{t-1}` */
+	sourceOp?: string;
+	/**
+	 * 本轮**瞬态**矩阵 [qk × vd]（轮内先于结果揭示，播完即换下一轮）：
+	 * 如 pred 的 S̃ = α·S_{t-1}。
+	 */
+	transient?: { name: string; data: number[][] };
+	/**
+	 * 本轮**第二个瞬态** [qk × vd]：update 模式的 Δ = k⊗e（由 `inputs` 外积得到，
+	 * 与 `transient`（S̃）一起相加写回 S）。pred / err 不填。
+	 */
+	delta?: { name: string; data: number[][] };
+	/**
+	 * update 模式的**中间结果** [qk × vd]：β_t·Δ_t（Δ 逐格乘 β，写回前的最后一步）。
+	 * 有了它，"S_t = S̃ + β·Δ"的每一步都有实物可看。
+	 */
+	scaled?: { name: string; data: number[][] };
+	/** 本轮结果行 [1 × vd]（pred 的 p_t、err 的 e_t）；update 的结果是常驻 S 本身，不填 */
+	result?: { name: string; data: number[] };
+	/** 门控标量（pred 的 α、update 的 β），标在输入条上方 */
+	gate?: { name: string; value: number };
+	/** 输入条之间的运算符号（如 err 的 `v_t − p_t`） */
+	op?: string;
+}
+
+/**
+ * "状态循环"视图：把一个算子**在 8 个 token 上的整条循环**演出来（GDN 的 delta rule）。
+ *
+ * 三种形态（`mode`）对应三条"token 3 演示"页——它们不该只演一个 token：
+ *   - `pred`   每轮：S̃ 出现 → k_t 左乘读出预测 p_t；
+ *   - `err`    每轮：v_t − p_t 逐元素相减得误差 e_t；
+ *   - `update` 每轮：Δ = k⊗e 出现 → 常驻 S 就地更新（states[r] → states[r+1]）。
+ *
+ * 动画按**轮次**切段（`phaseCells` 返回 8 段、每段 ≥ MIN_PHASE_MS），轮内两段：
+ * 瞬态矩阵揭示 → 结果行 / 常驻 S 揭示。输入条常显，作为当前轮的上下文。
+ */
+export interface LoopView extends TensorViewBase {
+	kind: 'loop';
+	/** 循环形态：pred 预测 / err 误差 / update 状态写回 / read 读出 */
+	mode: 'pred' | 'err' | 'update' | 'read';
+	/** `update`：常驻 S [qk × vd]（动画中就地更新） */
+	state?: MatRef;
+	/** `update`：S 的帧序列 states[0..8]（每轮更新后的值） */
+	states?: Mat[];
+	/** 每轮内容（t = 0..7） */
+	rounds: LoopRound[];
+}
+
 export type TensorView =
 	| ShapeView
 	| RowView
@@ -772,7 +895,8 @@ export type TensorView =
 	| TransformView
 	| SumView
 	| LookupView
-	| KvCacheView;
+	| KvCacheView
+	| LoopView;
 
 // ── 声明式动画 ────────────────────────────────────────────
 /** 语义引用——由渲染层解析成真实 DOM 节点，绝不用 DOM 选择器 */
@@ -966,6 +1090,16 @@ export interface ModelConfigLike {
 	q_head_norm?: boolean;
 	/** pre-mix 是否用上一子层的结果：V4 = `false`，V4.1 = `true`（Single-Pass mHC） */
 	hc_pre_from_prev_sublayer?: boolean;
+
+	// Qwen3.8 混合注意力（GDN 1+）需要的字段，可选
+	/** GDN（Gated DeltaNet 线性注意力）的 QK 头数与每头维度——状态**行** = qk_heads × qk_head_dim（真实 16 / 128） */
+	gdn_qk_heads?: number;
+	gdn_qk_head_dim?: number;
+	/** GDN 的 V 头数与每头维度——状态**列** = v_heads × v_head_dim（真实 48 / 128；V 头数 > QK 头数是结构特征） */
+	gdn_v_heads?: number;
+	gdn_v_head_dim?: number;
+	/** GQA：全局注意力层（`gattn`）的 KV 头数（真实 4；Q 头数用 `num_heads`，真实 24，6:1） */
+	num_key_value_heads?: number;
 
 	// Engram（DeepSeek V4.1 的 n-gram 哈希记忆）需要的字段，可选
 	/** 挂 engram 的层（真实 `[1, 14]`，都在编码器段）；空 = 无 engram */

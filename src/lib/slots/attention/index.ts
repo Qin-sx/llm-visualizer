@@ -15,6 +15,8 @@ import { swa } from './swa';
 import { csa } from './csa';
 import { hca } from './hca';
 import { csa2Full, csa2Reindex, csa2Reuse } from './csa2-plugins';
+import { gdn } from './gdn';
+import { gattn } from './gattn';
 
 register(mha);
 register(mla);
@@ -24,6 +26,8 @@ register(hca);
 register(csa2Full);
 register(csa2Reindex);
 register(csa2Reuse);
+register(gdn);
+register(gattn);
 registerImplementation(mlaAbsorb);
 
-export { mha, mla, mlaAbsorb, swa, csa, hca, csa2Full, csa2Reindex, csa2Reuse };
+export { mha, mla, mlaAbsorb, swa, csa, hca, csa2Full, csa2Reindex, csa2Reuse, gdn, gattn };

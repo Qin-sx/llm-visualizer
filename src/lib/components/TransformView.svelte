@@ -22,6 +22,7 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	import ValueRow from './ValueRow.svelte';
 	import { realLabel } from './realShape';
 	import Emph from './Emph.svelte';
+	import Formula from './Formula.svelte';
 
 	let {
 		view,
@@ -216,7 +217,11 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 			<!-- 输入块不画（`hideInput`）：行首放一个"算子名 + 箭头"的引头，链从输出开始——
 			     输入就是左边那块矩阵（如 `-compress-pool` 吞并 `-compress-kv` 时，v̄ 由 pool 的结果画） -->
 			<div class="mid lead">
-				<div class="op">{view.op}</div>
+				{#if view.opFormula}
+					<div class="op"><Formula tex={view.opFormula} /></div>
+				{:else}
+					<div class="op">{view.op}</div>
+				{/if}
 				<div class="ar">──▶</div>
 			</div>
 		{:else}
@@ -278,7 +283,11 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 			</div>
 
 			<div class="mid">
-				<div class="op">{view.op}</div>
+				{#if view.opFormula}
+					<div class="op"><Formula tex={view.opFormula} /></div>
+				{:else}
+					<div class="op">{view.op}</div>
+				{/if}
 				<div class="ar">──▶</div>
 				<div class="hint">逐行</div>
 			</div>
