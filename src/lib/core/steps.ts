@@ -74,7 +74,15 @@ export function phaseCells(t: TensorView): number[] {
 			// 逐组揭示时按"组的一列"计数：一次出 `groupRows` 个格子（`w ⊙ v` 那一步
 			// 一组 4 个 token 的同一列是一起算的），动画单位是**组**而不是格——按格数算
 			// 会把时长压死在 `MIN_PHASE_MS` 上（32 格 8 组：8×60ms ≪ 下限）。
-			return t.groupRows ? [Math.ceil(cellsOf(t.out.shape) / t.groupRows)] : [cellsOf(t.out.shape)];
+			// 有第二段（`then` 逐元素相加）时**另起一段**：先算完 out、再逐行加 term → result。
+			return t.then
+				? [
+						t.groupRows ? Math.ceil(cellsOf(t.out.shape) / t.groupRows) : cellsOf(t.out.shape),
+						t.then.result.data?.length ?? 1
+					]
+				: t.groupRows
+					? [Math.ceil(cellsOf(t.out.shape) / t.groupRows)]
+					: [cellsOf(t.out.shape)];
 		case 'mask':
 			return [cellsOf([t.scores.length, t.scores[0]?.length ?? 0])];
 		case 'concat':

@@ -75,6 +75,16 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	/** 第二段逐行（`then` 无 `b`）已经算完的行数 */
 	const thenRows = $derived(view.then && !view.then.b ? (view.then.result.data?.length ?? 0) : 0);
 	const thenDoneRows = $derived(Math.min(thenRows, Math.round(row2P * thenRows)));
+	/** `revealOrder: 'col'`（逐列）：第二段按**列**揭示——一列整列出现、再下一列 */
+	const thenCols = $derived(view.then && !view.then.b ? (view.then.result.shape[1] ?? 0) : 0);
+	const thenDoneCols = $derived(Math.min(thenCols, Math.round(row2P * thenCols)));
+	/** 第二段输出的揭示：逐行（整行）或逐列（整列） */
+	const revealThen = (d: number[][] | undefined) =>
+		!d
+			? []
+			: view.revealOrder === 'col'
+				? d.map((row) => row.map((v, j) => (j < thenDoneCols ? v : null)))
+				: reveal(d, thenDoneRows);
 	/** 链尾逐行段（`tail`）已经转完的行数 */
 	const tailDoneRows = $derived(Math.min(rows, Math.round(tailP * rows)));
 	const currentTailRow = $derived(Math.min(Math.max(0, rows - 1), tailDoneRows));
@@ -109,14 +119,30 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	// `cellSizeProp`（fillWidth 量出的占满边长）优先；`view.cellSize` 是视图自己要求放大
 	// （如 c128 的 4-5-6-7 步）；都没有（SSR / 首帧 / 别的行）退回静态兜底。
 	const cellSize = $derived(cellSizeProp ?? view.cellSize ?? transformCellSize(cols, compact, !!view.tail));
-	/** 每一列的宽度上限：**矩阵宽 + 1/4**（原则 ④）；最后一列不封顶、把剩下的全吃掉（原则 ⑤） */
-	const cap = $derived((cols * cellSize * 5) / 4);
+	/** 行标签列宽（与 `MatrixGrid` 的 `labelW` 同一算法：最长标签 × 8px + 右间距） */
+	const labelW = $derived(
+		view.input.rowLabels?.length
+			? Math.max(14, Math.max(...view.input.rowLabels.map((s) => s.length)) * 8 + 14)
+			: 0
+	);
+	/**
+	 * 每一列的宽度上限：**矩阵宽 + 行标签 + 1/4**（原则 ④）。行标签是矩阵的一部分
+	 * （`MatrixGrid` 的 SVG 已含标签列），上限必须把它算进去，否则列被 cap 卡窄、
+	 * 固定宽的 SVG 溢出到邻列盖住算子名。
+	 */
+	const cap = $derived(((cols * cellSize + labelW) * 5) / 4);
 	const inRow = $derived(view.input.data?.[currentRow] ?? []);
 	const outRow = $derived(view.output.data?.[currentRow] ?? []);
 	const thenRow = $derived(view.then?.result.data?.[currentRow] ?? []);
 
 	const fmt = (v: number | null | undefined) =>
-		v === null || v === undefined ? '—' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
+		v === null || v === undefined
+			? '—'
+			: !Number.isFinite(v)
+				? '∅'
+				: Math.abs(v) >= 100
+					? v.toFixed(0)
+					: v.toFixed(2);
 
 	/** 掩码段复用 MaskView（bare：不画它自己的表头/计数/图例，这里已经画了） */
 	const maskView = $derived<MaskView | null>(
@@ -206,7 +232,17 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 					<!-- 掩码块也要走同样的"注解在上面"结构：少了这两行，它的矩阵会比旁边的
 					     块高两行，对不齐 -->
 					{@render anno(view.input)}
-					<MaskGrid bare view={maskView} progress={maskP} {compact} {cellSize} />
+					<div class="grid-row">
+						<MaskGrid bare view={maskView} progress={maskP} {compact} {cellSize} />
+						{#if view.sideRef}
+							<div class="side-ref" title={view.sideRef.label ?? ''}>
+								<MatrixGrid data={view.sideRef.data} {cellSize} highlightRow={currentRow} />
+								<div class="sr-label">
+									{view.sideRef.name} <span>[{view.sideRef.shape.join(' × ')}]</span>
+								</div>
+							</div>
+						{/if}
+					</div>
 				<div class="prog">
 					{#if maskP < 1}
 						{#if view.preMaskParts?.length}
@@ -226,12 +262,23 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 				</div>
 				{:else}
 					{@render anno(view.input)}
-					<MatrixGrid
-						data={view.input.data ?? []}
-						{cellSize}
-						highlightRow={currentRow}
-						highlightCols={view.highlightCols}
-					/>
+					<div class="grid-row">
+						<MatrixGrid
+							data={view.input.data ?? []}
+							{cellSize}
+							highlightRow={currentRow}
+							highlightCols={view.highlightCols}
+							rowLabels={view.input.rowLabels}
+						/>
+						{#if view.sideRef}
+							<div class="side-ref" title={view.sideRef.label ?? ''}>
+								<MatrixGrid data={view.sideRef.data} {cellSize} highlightRow={currentRow} />
+								<div class="sr-label">
+									{view.sideRef.name} <span>[{view.sideRef.shape.join(' × ')}]</span>
+								</div>
+							</div>
+						{/if}
+					</div>
 				{/if}
 			</div>
 
@@ -256,9 +303,16 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 				highlightRow={mmWork > 0 && mmP > 0 ? mmI : currentRow}
 				scanRows={scanRows}
 				bands={view.output.bands}
+				rowLabels={view.output.rowLabels}
 				highlightCols={view.tail && !view.then && tailP > 0
 					? view.tail.highlightCols
 					: view.highlightCols}
+				highlightColGroups={view.highlightColGroups}
+				highlightColGroupsSolo={view.highlightColGroupsSolo}
+				highlightColGroupRow={
+					view.highlightColGroups && view.revealOrder !== 'col' ? currentRow : undefined
+				}
+				highlightColProgress={view.highlightColGroups ? (view.then ? row2P : rowP) : undefined}
 			/>
 			{#if !view.then}{@render progBar()}{/if}
 		</div>
@@ -293,24 +347,32 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 			<div class="mid">
 				<div class="op">{view.then.op}</div>
 				<div class="ar">──▶</div>
-				<div class="hint">逐行</div>
+				<div class="hint">{view.revealOrder === 'col' ? '逐列' : '逐行'}</div>
 			</div>
 			<div class="side final">
 				{@render head(view.then.result, true)}
 				{@render anno(view.then.result)}
 				<MatrixGrid
-					data={reveal(view.then.result.data, thenDoneRows)}
+					data={revealThen(view.then.result.data)}
 					{cellSize}
-					highlightRow={thenDoneRows}
+					highlightRow={view.revealOrder === 'col' ? undefined : thenDoneRows}
 					highlightCols={tailP > 0 ? view.tail?.highlightCols : undefined}
 				/>
-				<div class="prog">
-					{#if row2P < 1}
-						<span class="now">已算 <b>{thenDoneRows}</b> / {thenRows} 行</span>
-					{:else}
-						<span class="done">已算完 {thenRows} 行</span>
-					{/if}
-				</div>
+				{#if row2P > 0}
+					<div class="prog">
+						{#if row2P < 1}
+							{#if view.revealOrder === 'col'}
+								<span class="now">已算 <b>{thenDoneCols}</b> / {thenCols} 列</span>
+							{:else}
+								<span class="now">已算 <b>{thenDoneRows}</b> / {thenRows} 行</span>
+							{/if}
+						{:else}
+							<span class="done"
+								>{view.revealOrder === 'col' ? `已算完 ${thenCols} 列` : `已算完 ${thenRows} 行`}</span
+							>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		{/if}
 
@@ -368,6 +430,15 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 				<span class="eqop">=</span>
 				<b class="sum">{fmt(mmSum)}</b>
 			</div>
+		{:else if view.revealOrder === 'col' && view.then}
+			{@const doneCol = Math.max(0, thenDoneCols - 1)}
+			{@const xorCol = (view.then.result.data ?? []).map((r) => r[doneCol])}
+			<div class="detail-title">第 {Math.max(1, thenDoneCols)} 列：</div>
+			<ValueRow title={`${view.op} 用到的格子（前 ${Math.max(1, thenDoneCols + 1)} 格）`} data={inRow.slice(0, thenDoneCols + 1)} />
+			<ValueRow title={`${view.then.op} 之后（整列 ${rows} 行）`} data={xorCol} />
+			{#if view.tail && tailP > 0}
+				<ValueRow title={`${view.tail.op} 之后（第 ${currentTailRow} 行）`} data={view.tail.result.data?.[currentTailRow] ?? []} />
+			{/if}
 		{:else}
 			<div class="detail-title">第 {currentRow} 行：</div>
 			<ValueRow title="输入" data={inRow} />
@@ -421,6 +492,17 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 		grid-template-columns:
 			minmax(auto, var(--cap, auto)) auto minmax(auto, var(--cap, auto)) auto
 			minmax(auto, var(--last, auto));
+	}
+	/*
+	 * 第二段逐行（`then`）+ 链尾（`tail`）：7 项一行排开——
+	 * 输入 ──op1──▶ 中间 ──op2──▶ 结果 ──op3──▶ 末块（如 engram 的
+	 * 窗口 ──×乘子──▶ products ──滚动 XOR──▶ xor ──%素数──▶ 行号）。
+	 * `.row.has-tail:not(.with-b)` 只有 5 列，会把这 7 项折到第二行，必须扩列。
+	 */
+	.row.chained.has-tail:not(.with-b) {
+		grid-template-columns:
+			minmax(auto, var(--cap, auto)) auto minmax(auto, var(--cap, auto)) auto
+			minmax(auto, var(--cap, auto)) auto minmax(auto, var(--last, auto));
 	}
 	/*
 	 * 输入块不画（`hideInput`）：链从输出开始——行首的"引头"（算子名 + 箭头）占第 1 列，
@@ -479,6 +561,22 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	}
 	.row.with-b.has-tail .side.tail-final {
 		grid-area: 2 / 6;
+	}
+	.grid-row {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.35rem;
+	}
+	.side-ref {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.15rem;
+	}
+	.sr-label {
+		font-size: 0.6rem;
+		color: #64748b;
+		white-space: nowrap;
 	}
 	.side {
 		display: flex;

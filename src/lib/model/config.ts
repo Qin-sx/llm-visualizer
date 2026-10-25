@@ -349,6 +349,11 @@ export const V4_1_CFG: ModelConfigLike & { seed: number } = {
 	top_k: 2,
 	n_hash_layers: 0,
 
+	// ── Engram（查表记忆）───────────────────────
+	engram_layer_ids: [1], // 真实 [1, 14]（都在编码器段）；演示只挂层 1
+	// 8 个 = seq_len；第 1 个 "The" 与第 7 个 "the" 做大小写对照（规范化后同 id → 同行号）
+	engram_tokens: ['The', 'quick', 'brown', 'fox', 'jumps', 'over', 'the', 'dog'],
+
 	seed: 42
 };
 
@@ -382,7 +387,15 @@ export const REAL_V4_1 = {
 	index_sources: [2, 8, 14, 20, 24, 28, 32, 36],
 	candidate_source: 20,
 	candidate_topk_blocks: 2048,
-	candidate_block_size: 8
+	candidate_block_size: 8,
+	// Engram（真实 config.json）：两张 ≈3.84 亿行 × 256 维 fp8 表 ≈ 98 GB/张（合计 ≈ 196B 参数）
+	engram_layer_ids: [1, 14],
+	engram_num_embeddings: [384006168, 384016682],
+	engram_head_dim: 256,
+	engram_max_ngram_size: 4,
+	engram_n_heads: 8,
+	engram_vocab_size: 16000000,
+	engram_compressed_vocab_size: 99092
 } as const;
 
 /** V4.1-Flash：全 MoE + CSA2（Full / Reindex / Reuse）逐层固定 */
@@ -529,7 +542,9 @@ export function pluginsOf(spec: ModelSpec): string[] {
 		...new Set([
 			...spec.ffnByLayer,
 			...spec.attnByLayer.filter((a): a is string => !!a),
-			...spec.attnChoices
+			...spec.attnChoices,
+			// V4.1 的 engram：cfg 声明了 engram 层才初始化（独立阶段，不在 attention / ffn 槽）
+			...(spec.cfg.engram_layer_ids?.length ? ['engram'] : [])
 		])
 	];
 }
@@ -563,4 +578,14 @@ export function attnIdFor(spec: ModelSpec, layer: number, choice: string): strin
 /** 某层的 FFN 插件 id */
 export function ffnIdFor(spec: ModelSpec, layer: number): string {
 	return spec.ffnByLayer[layer] ?? DEFAULT_FFN_BY_KIND[layerKind(spec.cfg, layer)];
+}
+
+/**
+ * 某一层的 engram 插件（`cfg.engram_layer_ids` 声明的层才有；其余层返回 `null`）。
+ *
+ * engram 不是 attention / FFN 槽的插件，而是"层输入流上的查表记忆注入"——
+ * 流程按这个 id 解析插件、forward 按它决定在哪层算，core 不出现 engram 名字。
+ */
+export function engramIdFor(spec: ModelSpec, layer: number): string | null {
+	return spec.cfg.engram_layer_ids?.includes(layer) ? 'engram' : null;
 }

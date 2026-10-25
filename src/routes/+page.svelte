@@ -13,6 +13,7 @@
 	import Pipeline from '$lib/components/Pipeline.svelte';
 	import StepPanel from '$lib/components/StepPanel.svelte';
 	import PlayerBar from '$lib/components/Player.svelte';
+	import TopNav from '$lib/components/TopNav.svelte';
 
 	/**
 	 * **代表模型**：注意力与 FFN 都按层定下来，所以 UI 上不是"自由组合插件"，
@@ -26,16 +27,24 @@
 	 *
 	 * **Residual 只在有残差阶段的模型（R1 普通残差 / V4 mHC）显示**，
 	 * 没有残差的模型给一个点了没反应的开关只会误导。
+	 * **Engram 只在 cfg.engram_layer_ids 非空的模型（V4.1）显示**，同样道理。
 	 */
 	const togglesFor = (m: ModelSpec) =>
 		(getFlow('llm').stageToggles ?? LLM_STAGE_TOGGLES).filter(
-			(t) => t.id !== 'residual' || m.residual !== 'none'
+			(t) =>
+				(t.id !== 'residual' || m.residual !== 'none') &&
+				(t.id !== 'engram' || (m.cfg.engram_layer_ids?.length ?? 0) > 0)
 		);
 	const stageToggles = $derived(togglesFor(model));
 
 	/** 模型内可挑的注意力（R1 有 MHA / MLA）；空 = 逐层固定（V4） */
 	let attnId = $state('');
 	let layer = $state(0);
+
+	/** 当前层有没有 engram（V4.1 只挂第 2 层）——Engram 开关据此禁用并提示 */
+	const layerHasEngram = $derived(model.cfg.engram_layer_ids?.includes(layer) ?? false);
+	/** 挂 engram 的那层的 UI 层号（1 开头；demo = 2） */
+	const engramLayerLabel = $derived((model.cfg.engram_layer_ids?.[0] ?? 0) + 1);
 
 	/**
 	 * 换模型时把不适用的选择清掉：R1 选的 MLA 不能带进 V4，层号也要落在范围内。
@@ -172,7 +181,10 @@
 			<h1>LLM<span>Visualizer</span></h1>
 			<p>可插拔地拆解大模型的注意力与 MoE 内部机制</p>
 		</div>
-		<div class="badge">教学缩放版 · 随机权重</div>
+		<div class="hdr-right">
+			<TopNav active="model" />
+			<div class="badge">教学缩放版 · 随机权重</div>
+		</div>
 	</header>
 
 	<section class="controls">
@@ -239,10 +251,19 @@
 			<span class="ctl-label">展示阶段（关掉的整段从流程里去掉）</span>
 			<div class="layer-row">
 				{#each stageToggles as t (t.id)}
+					{@const engramAway = t.id === 'engram' && !layerHasEngram}
 					<button
 						class="stage-chip"
 						class:active={!offStages.includes(t.id)}
-						title={offStages.includes(t.id) ? `打开 ${t.title}` : `关掉 ${t.title}`}
+						class:unavailable={engramAway}
+						title={
+							engramAway
+								? `只有第 ${engramLayerLabel} 层有 Engram（当前第 ${layer + 1} 层没有）`
+								: offStages.includes(t.id)
+									? `打开 ${t.title}`
+									: `关掉 ${t.title}`
+						}
+						disabled={engramAway}
 						onclick={() => toggleStage(t.id)}
 					>
 						{t.title}
@@ -291,6 +312,7 @@
 			维度按 {demo.model.name} 的结构等比缩小；权重为固定 seed
 			的随机值——本页讲的是<b>机制</b>，不是知识。
 		</div>
+		<p class="lic"><a href={base + '/kernel/'}>内核机制：FlashAttention 怎么分块执行 →</a></p>
 		<p class="lic"><a href={base + '/licenses/'}>第三方许可 →</a></p>
 	</aside>
 
@@ -343,6 +365,13 @@
 		margin: 0.2rem 0 0;
 		font-size: 0.8rem;
 		color: #64748b;
+	}
+	.hdr-right {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		flex-wrap: wrap;
+		justify-content: flex-end;
 	}
 	.badge {
 		font-size: 0.68rem;
@@ -469,6 +498,18 @@
 		color: #3730a3;
 		font-weight: 600;
 		text-decoration: none;
+	}
+	/* 该阶段只在特定层有（如 V4.1 的 Engram 只在第 2 层）：切到其他层时灰化 + 悬停提示 */
+	.stage-chip.unavailable {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+	.stage-chip.unavailable.active {
+		background: #f8fafc;
+		border-color: #e2e8f0;
+		color: #cbd5e1;
+		font-weight: 400;
+		text-decoration: line-through;
 	}
 	.legend {
 		display: flex;

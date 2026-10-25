@@ -208,34 +208,34 @@
 			<div class="upd-grid">
 				<div class="mat">
 					<span class="nm src-nm">{round?.source?.name}</span>
-					<MatrixGrid data={round?.source?.data ?? []} cellSize={CS} />
+					<MatrixGrid data={round?.source?.data ?? []} cellSize={compact ? 22 : 30} />
 				</div>
 				<div class="chainop"><Formula tex={round?.sourceOp ?? ''} /></div>
 				<div class="mat">
 					<span class="nm trans-nm">{round?.transient?.name}</span>
-					<MatrixGrid data={transData} cellSize={CS} />
+					<MatrixGrid data={transData} cellSize={compact ? 22 : 30} />
 				</div>
 
 				<!-- 行2：k_tᵀ（列）⊗ e_t（行）→ Δ → ×β → β·Δ -->
 				<div class="prod-chain">
 					<div class="strip">
 						<span class="nm">k_{cur}ᵀ</span>
-						<MatrixGrid data={kColData} cellSize={CS} />
+						<MatrixGrid data={kColData} cellSize={compact ? 20 : 26} />
 					</div>
 					<span class="op">⊗</span>
 					<div class="strip">
 						<span class="nm">{round?.inputs[0]?.name}</span>
-						<MatrixGrid data={[round?.inputs[0]?.data ?? []]} cellSize={CS} />
+						<MatrixGrid data={[round?.inputs[0]?.data ?? []]} cellSize={compact ? 20 : 26} />
 					</div>
 					<span class="ar">──▶</span>
 					<div class="strip">
 						<span class="nm delta-nm">{round?.delta?.name}</span>
-						<MatrixGrid data={deltaData} cellSize={CS} />
+						<MatrixGrid data={deltaData} cellSize={compact ? 20 : 26} />
 					</div>
 					<span class="op">×{fmt(round?.gate?.value ?? 0)}▶</span>
 					<div class="strip">
 						<span class="nm scaled-nm">{round?.scaled?.name}</span>
-						<MatrixGrid data={scaledData} cellSize={CS} />
+						<MatrixGrid data={scaledData} cellSize={compact ? 20 : 26} />
 					</div>
 				</div>
 			</div>
@@ -247,7 +247,7 @@
 					<span class="sz">[{qk} × {vd}]</span>
 					<span class="real">{view.state ? realLabel(view.state) : '\u00a0'}</span>
 				</div>
-				<MatrixGrid data={sData} cellSize={CS_S} highlightCell={hlCell} />
+				<MatrixGrid data={sData} cellSize={compact ? 26 : 40} highlightCell={hlCell} />
 				<div class="src">S_t = S̃ + β_t·Δ_t（常驻，就地更新）</div>
 			</div>
 		</div>

@@ -21,20 +21,50 @@
 
 	let { view, progress = 0 }: { view: LookupView; progress?: number } = $props();
 
+	const perRow = $derived(view.perRow ?? 1);
 	const rows = $derived(view.rows.length);
 	const doneRows = $derived(Math.min(rows, Math.round(progress * rows)));
-	/** 正在取第几行 */
+	/** 正在取第几行（= 第几块：perRow > 1 时半个结果行） */
 	const current = $derived(Math.min(Math.max(0, rows - 1), doneRows));
 	const key = $derived(view.keys[current] ?? 0);
+	/** 当前块落在结果矩阵的第几行（perRow > 1 时按块折算） */
+	const resultRow = $derived(perRow > 1 ? Math.floor(current / perRow) : current);
+	/** 当前块是该结果行里的第几块（0 = 左半、1 = 右半） */
+	const blockIdx = $derived(perRow > 1 ? current % perRow : 0);
+	/** 每个块占结果矩阵的几列（如 4 = 一个查表行向量宽） */
+	const blockCols = $derived(perRow > 1 ? Math.floor(view.result.shape[1] / perRow) : view.result.shape[1]);
+	/** perRow > 1 时结果矩阵左侧的 id 标签：每行 perRow 段（第 j 段 = 第 j 次查表的行号） */
+	const labelParts = $derived(
+		perRow > 1
+			? Array.from({ length: Math.ceil(rows / perRow) }, (_, i) =>
+					Array.from({ length: perRow }, (_, j) => `#${view.keys[i * perRow + j] ?? 0}`)
+				)
+			: undefined
+	);
+	/** 正在高亮的标签段：正在取的那个 id [结果行, 块号] */
+	const labelHL = $derived<[number, number] | undefined>(perRow > 1 ? [resultRow, blockIdx] : undefined);
 
-	/** 未取到的行留白，取到的写真实数字 */
+	/** 未取到的格子留白，取到的写真实数字（perRow > 1 时按 (结果行, 块) 折算） */
 	const revealed = $derived(
-		view.rows.map((r, i) => (i < doneRows ? r : r.map(() => null)))
+		perRow > 1
+			? (view.result.data ?? []).map((row, i) =>
+					row.map((v, j) => {
+						const b = i * perRow + Math.floor(j / blockCols);
+						return b < doneRows ? v : null;
+					})
+				)
+			: view.rows.map((r, i) => (i < doneRows ? r : r.map(() => null)))
 	);
 
 	const cellSize = 24;
-	/** 列的宽度上限：**表那块的宽 + 1/4**（原则 ④）；最后一列不封顶、把剩下的全吃掉（原则 ⑤） */
-	const cap = $derived((view.table.shape[1] * cellSize * 5) / 4);
+	/** 行标签列宽（与 `MatrixGrid` 的 `labelW` 同一算法：最长标签 × 8px + 右间距）——如查表页表左侧的 key（行号） */
+	const labelW = $derived(
+		view.table.rowLabels?.length
+			? Math.max(14, Math.max(...view.table.rowLabels.map((s) => s.length)) * 8 + 14)
+			: 0
+	);
+	/** 列的宽度上限：**表那块的宽 + 行标签 + 1/4**（原则 ④）；最后一列不封顶、把剩下的全吃掉（原则 ⑤） */
+	const cap = $derived(((view.table.shape[1] * cellSize + labelW) * 5) / 4);
 </script>
 
 {#snippet head(ref: MatRef, accent = false)}
@@ -53,15 +83,20 @@
 	<div class="keys">
 		<span class="keys-title">{view.keyName ?? 'key'}</span>
 		{#each view.keys as k, i (i)}
-			<span class="chip" class:done={i < doneRows} class:on={i === current}>t{i} = #{k}</span>
+			<span class="chip" class:done={i < doneRows} class:on={i === current}>{view.keyLabels?.[i] ?? `t${i}`} = #{k}</span>
 		{/each}
 	</div>
 
 	<div class="row">
-		<div class="side">
-			{@render head(view.table)}
-			<MatrixGrid data={view.table.data ?? []} {cellSize} highlightRow={key} />
-		</div>
+	<div class="side">
+		{@render head(view.table)}
+		<MatrixGrid
+			data={view.table.data ?? []}
+			{cellSize}
+			highlightRow={key}
+			rowLabels={view.table.rowLabels}
+		/>
+	</div>
 
 		<div class="mid">
 			<div class="op">查表</div>
@@ -71,14 +106,21 @@
 
 		<div class="side result">
 			{@render head(view.result, true)}
-			<MatrixGrid data={revealed} {cellSize} highlightRow={current} />
+			<MatrixGrid
+				data={revealed}
+				{cellSize}
+				highlightRow={resultRow}
+				bands={view.result.bands}
+				rowLabelParts={labelParts}
+				rowLabelPartHighlight={labelHL}
+			/>
 			<div class="prog">已取出 <b>{doneRows}</b> / {rows} 行</div>
 		</div>
 	</div>
 
 	<div class="detail">
 		<div class="eq">
-			<b>{view.result.name}[{current}]</b>
+			<b>{view.result.name}[{resultRow}]{perRow > 1 ? (blockIdx === 0 ? ' 左半' : ' 右半') : ''}</b>
 			<span class="eqop">=</span>
 			<b>{view.table.name}[{key}]</b>
 			<span class="eqop">— 直接取第 {key} 行，没有任何乘法</span>
