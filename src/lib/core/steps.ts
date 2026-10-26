@@ -16,6 +16,7 @@ export function isAnimatable(t: TensorView): boolean {
 		t.kind === 'sum' ||
 		t.kind === 'lookup' ||
 		t.kind === 'kvcache' ||
+		t.kind === 'loop' ||
 		(t.kind === 'matrix' && !!t.animated) ||
 		(t.kind === 'row' && !!t.animated) ||
 		(t.kind === 'bars' && !!t.animated)
@@ -24,23 +25,27 @@ export function isAnimatable(t: TensorView): boolean {
 
 /**
  * 把本步的可动画视图切成"动画单元"，页级进度按单元数等分：
- *   - **同一行**且标了 `parallel`（并行分支）或 `sync`（必须同步）的多个视图算**一个**单元
+ *   - **同一行**且标了 `parallel`（并行分支）或 `sync`（必须同步）的视图算**一个**单元
  *     → 一起播；区别在 `progressOf` 里（`parallel` 按工作量反比缩放、`sync` 用同一个进度）；
+ *   - **同一行但 `phase` 不同**的并行视图**各自成单元**——"同行多条链"时链间同步、
+ *     链内先后（如 gdn-qk 的 Q/K 投影对 phase 0 → Q/K RoPE 对 phase 1）；
  *   - 其余视图各自一个单元 → 按等分依次播。
  */
 export function animationUnits(step: Step): TensorView[][] {
 	const units: TensorView[][] = [];
-	const byRow = new Map<number, TensorView[]>();
+	const byRow = new Map<string, TensorView[]>();
 	for (const t of step.tensors) {
 		if (!isAnimatable(t)) continue;
 		if (t.row !== undefined && (t.parallel || t.sync)) {
-			const shared = byRow.get(t.row);
+			// 分组键 = 行 + 动画阶段：同 (row, phase) 的并行视图同单元，跨 phase 分开
+			const key = `${t.row}|${t.phase ?? 0}`;
+			const shared = byRow.get(key);
 			if (shared) {
 				shared.push(t);
 				continue;
 			}
 			const group = [t];
-			byRow.set(t.row, group);
+			byRow.set(key, group);
 			units.push(group);
 			continue;
 		}
@@ -63,12 +68,21 @@ const cellsOf = (shape: number[]) => Math.max(1, shape[0] * (shape[1] ?? 1));
 export function phaseCells(t: TensorView): number[] {
 	switch (t.kind) {
 		case 'matmul':
-			return [cellsOf(t.out.shape)];
+			// 有 `bPre`（B 的前置链，如衰减 S_{t−1} →×α→ S̃）时拆两段：先揭示 b（衰减段）、再算 C
+			return t.bPre ? [cellsOf(t.b.shape), cellsOf(t.out.shape)] : [cellsOf(t.out.shape)];
 		case 'ewise':
 			// 逐组揭示时按"组的一列"计数：一次出 `groupRows` 个格子（`w ⊙ v` 那一步
 			// 一组 4 个 token 的同一列是一起算的），动画单位是**组**而不是格——按格数算
 			// 会把时长压死在 `MIN_PHASE_MS` 上（32 格 8 组：8×60ms ≪ 下限）。
-			return t.groupRows ? [Math.ceil(cellsOf(t.out.shape) / t.groupRows)] : [cellsOf(t.out.shape)];
+			// 有第二段（`then` 逐元素相加）时**另起一段**：先算完 out、再逐行加 term → result。
+			return t.then
+				? [
+						t.groupRows ? Math.ceil(cellsOf(t.out.shape) / t.groupRows) : cellsOf(t.out.shape),
+						t.then.result.data?.length ?? 1
+					]
+				: t.groupRows
+					? [Math.ceil(cellsOf(t.out.shape) / t.groupRows)]
+					: [cellsOf(t.out.shape)];
 		case 'mask':
 			return [cellsOf([t.scores.length, t.scores[0]?.length ?? 0])];
 		case 'concat':
@@ -109,6 +123,10 @@ export function phaseCells(t: TensorView): number[] {
 		case 'kvcache':
 			// 逐个 token 揭示（缓存是一行一行填起来的）
 			return [Math.max(1, t.blocks[0]?.data?.length ?? t.blocks.length)];
+		case 'loop':
+			// 状态循环按**轮次**切段：每轮一段（一轮 ≥ MIN_PHASE_MS，8 轮 ≈ 9.6s）。
+			// 轮内"输入条 → Δ → S 更新"的细分由 LoopView 自己按段内进度分配。
+			return t.rounds.map(() => 1);
 		case 'bars':
 			return [Math.max(1, t.data.length)];
 		default:

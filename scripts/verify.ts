@@ -8,7 +8,7 @@
  */
 import '../src/lib/slots';
 import '../src/lib/flows';
-import { buildLlmFlow, type LlmFlowResult } from '../src/lib/flows/llm';
+import { buildLlmFlow, LLM_STAGE_TOGGLES, type LlmFlowResult } from '../src/lib/flows/llm';
 import { computeFlash } from '../src/lib/kernels/flash';
 import {
 	buildFlashProgram,
@@ -20,7 +20,7 @@ import {
 } from '../src/lib/kernels/program';
 import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin } from '../src/lib/core/registry';
 import { matRefsOf } from '../src/lib/core/overview';
-import { CONFIG, REAL_R1, REAL_V4_1, REAL_V4_FLASH, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
+import { CONFIG, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
 import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
 import {
 	animationUnits,
@@ -50,6 +50,8 @@ import type { MhaTrace } from '../src/lib/slots/attention/mha';
 import type { MlaTrace } from '../src/lib/slots/attention/mla';
 import type { MlaAbsorbTrace } from '../src/lib/slots/attention/absorb';
 import type { HybridTrace } from '../src/lib/slots/attention/hybrid';
+import type { GdnTrace, GdnWeights } from '../src/lib/slots/attention/gdn';
+import type { GattnTrace } from '../src/lib/slots/attention/gattn';
 import type { Step, MatRef } from '../src/lib/core/types';
 import type { MoeTrace, MoeWeights } from '../src/lib/slots/ffn-moe/deepseek-moe';
 import { PARALLEL_CFG, TP_CHOICES, headsPerRank, moeInterPerRank } from '../src/lib/parallel/config';
@@ -226,6 +228,12 @@ function assertNoDuplicateMatrices(steps: Step[], label: string) {
 				// `hideInput: true` 的变换：输入由同一步里别的视图画（如矩阵乘的 C），
 				// 这里不重画，所以不参与"同一个矩阵画两次"的计数
 				if (t.kind === 'transform' && t.hideInput && ref === t.input) continue;
+				// `hideB: true` 的矩阵乘：B 由同一步里别的视图画（如衰减 transform 的输出 S̃），
+				// 这里不重画（`MatmulView` 只画引用标签），同样不参与计数
+				if (t.kind === 'matmul' && t.hideB && ref === t.b) continue;
+				// `hiddenTermNames` 的求和项：矩阵由同行左边的另一块视图画（如 ewise 输出的
+				// gate·v），sum 里只留名字占位，也不参与计数
+				if (t.kind === 'sum' && t.hiddenTermNames?.includes(ref.name)) continue;
 				const f = first.get(ref.name);
 				// **并行分支共用同一份输入**不算重复画：如写回页两条流都读同一份 y / r_0 / r_1，
 				// 两边数据相同、又都是 `parallel`——这是有意的并排展示。串行链里同名同数据仍要抓
@@ -1139,11 +1147,14 @@ console.log('\n[播放器单步]');
 		['V4-CSA', buildLlmFlow({ modelId: 'v4-flash', attnId: '', ffnId: 'auto', layer: 2 })],
 		['V4-HCA', buildLlmFlow({ modelId: 'v4-flash', attnId: '', ffnId: 'auto', layer: 3 })],
 		['V4.1-SWA', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 0 })],
+		['V4.1-Engram', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 1 })],
 		['V4.1-C2-F', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 2 })],
 		['V4.1-C2-Ru', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 3 })],
 		['V4.1-C1-F', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 5 })],
 		['V4.1-C1-I', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 6 })],
-		['V4.1-C1-Ru', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 7 })]
+		['V4.1-C1-Ru', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 7 })],
+		['Qwen3.8-GDN', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 0 })],
+		['Qwen3.8-GAttn', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 3 })]
 	];
 	for (const [label, d] of walkFlows) {
 		const zero = d.steps.filter((s) => stepDurationMs(s) <= 0).map((s) => s.id);
@@ -3014,6 +3025,7 @@ console.log('\n[DeepSeek V4.1 CSA2：Full / Reindex / Reuse]');
 	// 每条流程全量断言（格子尺寸 / 形状能乘 / 无重复矩阵 / 总览 / 真实尺寸 / 公式 / 占位符）
 	for (const [label, d] of [
 		['V4.1-SWA', swaD],
+		['V4.1-Engram', v41(1)],
 		['V4.1-C2-F', full2D],
 		['V4.1-C2-Ru', reuse2D],
 		['V4.1-C1-F', full1D],
@@ -3182,6 +3194,293 @@ console.log('\n[DeepSeek V4.1 CSA2：Full / Reindex / Reuse]');
 	assert(
 		JSON.stringify(dn) === JSON.stringify(dn) && dr === 2,
 		`头维 ${hd} = nope ${dn} + rope ${dr}（V4.1 与 V4 demo 同构）`
+	);
+}
+
+console.log('\n[DeepSeek V4.1 Engram：查表记忆]');
+{
+	const v41 = (layer: number, off?: string[]) =>
+		buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer, off });
+	const cfg = V4_1_FLASH_MODEL.cfg;
+	const S = cfg.seq_len;
+	const hc = cfg.hc_mult!;
+	const D = cfg.d_model;
+	const engD = v41(1);
+	const lt = engD.trace.layers[1];
+	const stepOf = (id: string) => engD.steps.find((s) => s.id === id);
+
+	// ── 结构：只挂层 1、5 步、默认关 ──
+	console.log('    结构：');
+	assert(
+		JSON.stringify(cfg.engram_layer_ids) === JSON.stringify([1]),
+		'engram 只挂层 1（真实 [1, 14]，演示缩到 [1]）'
+	);
+	assert(
+		cfg.engram_tokens?.length === S && cfg.engram_tokens[0] === 'The' && cfg.engram_tokens[6] === 'the',
+		`演示 token ${S} 个（= seq_len）：${cfg.engram_tokens!.join(' ')}——第 1 个 "The" 与第 7 个 "the" 做大小写对照`
+	);
+	const engIds = engD.steps.filter((s) => s.id.startsWith('engram-')).map((s) => s.id);
+	assert(
+		engIds.join(',') === 'engram-normalize,engram-hash,engram-lookup,engram-wkv,engram-gate,engram-gate-mul',
+		`层 1 有 6 个 engram 步骤（${engIds.join(' / ')}）——打分链一页（x⊙key → Σ → ×rsqrt → σ），乘积 + 加回一页（gate ⊙ v → x + gate·v）`
+	);
+	assert(
+		!v41(0).steps.some((s) => s.id.startsWith('engram-')),
+		'层 0 没有 engram 步骤（只层 1 挂）'
+	);
+	assert(
+		!v41(1, ['engram']).steps.some((s) => s.id.startsWith('engram-')),
+		"关掉 engram 阶段后步骤消失（off: ['engram']）——默认关的语义"
+	);
+	assert(
+		LLM_STAGE_TOGGLES.find((t) => t.id === 'engram')?.defaultOn === false,
+		'Engram 阶段开关默认关（先看完注意力主线再手动开）'
+	);
+	assert(!!lt.engram, 'forward 的层 1 trace 带 engram（数值真的算进 attention 的输入流了）');
+
+	// ── 步骤 1 规范化：大小写对照 + 行左侧单词标签 ──
+	console.log('    规范化与哈希：');
+	const normT = stepOf('engram-normalize')?.tensors[0];
+	const normOut = normT?.kind === 'transform' ? (normT.output.data ?? []) : [];
+	assert(
+		normOut[0]?.[0] === normOut[6]?.[0],
+		`规范化后 "The" 与 "the" 是同一压缩 id（${normOut[0]?.[0]}）——大小写/空白不敏感，同一个词永远查同一行`
+	);
+	assert(
+		normT?.kind === 'transform' &&
+			JSON.stringify(normT.input.rowLabels) === JSON.stringify(cfg.engram_tokens) &&
+			JSON.stringify(normT.output.rowLabels) === JSON.stringify(cfg.engram_tokens!.map((t) => t.toLowerCase())) &&
+			normT.input.rowLabels!.length === (normT.input.data?.length ?? 0),
+		'规范化页矩阵左侧带单词标签（原始 → 小写，每行一个），能看清哪个词被压缩'
+	);
+
+	// ── 步骤 2 滚动哈希：同一页三个先后动画（×乘子 → 滚动 XOR → %素数）；行号 = 窗口的纯函数 ──
+	const tMul = stepOf('engram-hash')?.tensors[0];
+	const win = tMul?.kind === 'transform' ? (tMul.input.data ?? []) : [];
+	const prod = tMul?.kind === 'transform' ? (tMul.output.data ?? []) : [];
+	const xr = tMul?.kind === 'transform' && tMul.then ? (tMul.then.result.data ?? []) : [];
+	const h = tMul?.kind === 'transform' && tMul.tail ? (tMul.tail.result.data ?? []) : [];
+	const mul = [3, 7, 11, 13]; // 与 slots/engram.ts 的演示乘子一致
+	const primes = [5, 7, 11, 13, 17, 19]; // 6 个素数桶：3 n-gram × 2 头（与 slots/engram.ts 一致）
+	// ① × 乘子：products = 压缩 id × m_s（逐元素）
+	assert(
+		prod.length === S && prod.every((row, i) => row.every((v, s) => v === win[i][s] * mul[s])),
+		'① products = 压缩 id × 奇数乘子（逐元素）——滚动哈希的第一步'
+	);
+	// 同一页（一个 transform 的 then 链 + tail）：段 1 = ×乘子、段 2 = 滚动 XOR（逐列揭示）、
+	// 段 3 = %素数；products 列框在段 2（then）驱动——solo 只框当前列组（2g 前 2 格 → 3g 前 3 格 → 4g 前 4 格）
+	assert(
+		tMul?.kind === 'transform' &&
+			!!tMul.then &&
+			tMul.revealOrder === 'col' &&
+			JSON.stringify(tMul.highlightColGroups) === JSON.stringify([
+				[0, 1],
+				[0, 1, 2],
+				[0, 1, 2, 3]
+			]) &&
+			tMul.highlightColGroupsSolo === true,
+		'滚动哈希同一页三个先后动画（×乘子 → 滚动 XOR → %素数），滚动 XOR 逐列揭示，products 列框随段 2 驱动（solo 当前列组）'
+	);
+	assert(
+		tMul?.kind === 'transform' && !!tMul.tail && tMul.tail.op === '% 素数',
+		'% 素数并进滚动哈希页（tail 第三段：xor ──%素数──▶ 行号），和 ×乘子 / 滚动 XOR 同一页先后播'
+	);
+	// ② 滚动 XOR：2-gram = p0⊕p1、3-gram = 再⊕p2、4-gram = 再⊕p3
+	assert(
+		xr.length === S &&
+			xr.every((row, i) => {
+				const x2 = prod[i][0] ^ prod[i][1];
+				const x3 = x2 ^ prod[i][2];
+				const x4 = x3 ^ prod[i][3];
+				return row[0] === x2 && row[1] === x3 && row[2] === x4;
+			}),
+		'② xor：2-gram = p₀⊕p₁、3-gram = 再⊕p₂、4-gram = 再⊕p₃（滚动累积，3 列）'
+	);
+	// ③ % 素数：行号 6 列 = 每 n-gram 2 头（列 h 用 xor[⌊h/2⌋] % primes[h]）
+	assert(
+		h.length === S &&
+			h.every((row, i) => row.every((v, c) => v === ((xr[i][Math.floor(c / 2)] % primes[c]) + primes[c]) % primes[c])),
+		'③ 行号 6 列 = 3 个 n-gram × 2 头，各按自己的素数桶取模（2-gram %5/%7、3-gram %11/%13、4-gram %17/%19）'
+	);
+	// "同一串 token（大小写/空白不同）哈希行号相同"：大小写不敏感已由规范化保证
+	//（The/the 同压缩 id，步骤 1），哈希本身是**压缩窗口的纯函数**——重算一遍必须逐行一致
+	let det = true;
+	for (let i = 0; i < S && det; i++) {
+		const pp = win[i].map((c, s) => c * mul[s]);
+		const x2 = pp[0] ^ pp[1];
+		const x3 = x2 ^ pp[2];
+		const x4 = x3 ^ pp[3];
+		const xs = [x2, x3, x4];
+		for (let c = 0; c < 6; c++) {
+			const want = ((xs[Math.floor(c / 2)] % primes[c]) + primes[c]) % primes[c];
+			if (h[i][c] !== want) det = false;
+		}
+	}
+	assert(det, '行号 = 规范化窗口的纯函数（重算一致）——同一串 token（含大小写/空白差异）永远同一行号');
+	assert(
+		h.every((row) => row.every((v, c) => v! >= 0 && v! < primes[c])),
+		`行号落在各自素数桶范围（0..${primes.map((p) => p - 1).join(' / 0..')}）——不同 n-gram / 头落不同行`
+	);
+	assert(
+		tMul?.kind === 'transform' && !!tMul.tail && JSON.stringify(tMul.tail.result.realShape) === JSON.stringify([S, 24]),
+		'行号标注了真实 24 列（(n−1)·H = 3×8）'
+	);
+	assert(
+		tMul?.kind === 'transform' &&
+			tMul.then &&
+			JSON.stringify(tMul.then.result.realShape) === JSON.stringify([S, 3]),
+		'xor 标注了真实 3 列（2-gram / 3-gram / 4-gram 各一个滚动 XOR）——取模前每 n-gram 一个值、取模后 ×8 头才是 24 列'
+	);
+
+	// ── 步骤 3 查表 + 拼接同一页：e₃|e₄ 一个矩阵按列切分（左 3-gram 右 4-gram）──
+	console.log('    查表 + 拼接（同一页按列并排）：');
+	const lk = stepOf('engram-lookup')?.tensors[0];
+	if (lk?.kind === 'lookup') {
+		assert(
+			JSON.stringify(lk.keys) === JSON.stringify(h.flatMap((r) => [r[2], r[4]])),
+			`查表的 key = 每 token 两列行号交错（3-gram 头0、4-gram 头0，共 ${S * 2} 个）——同一 token 的两行并排拼进同一行`
+		);
+		assert(lk.perRow === 2, 'perRow = 2：结果矩阵一行 = 连续两次查表按列并排（查表 + 拼接同一页，不再单独 concat 一步）');
+		assert(
+			JSON.stringify(lk.keyLabels) === JSON.stringify(Array.from({ length: S }, (_, i) => [`t${i}·3g`, `t${i}·4g`]).flat()),
+			'key chips 带每 token 的 3g/4g 标签（t0·3g / t0·4g / …）'
+		);
+		const table = lk.table.data ?? [];
+		const wantRows = h.flatMap((r) => [table[r[2]], table[r[4]]]);
+		assert(
+			JSON.stringify(lk.rows) === JSON.stringify(wantRows),
+			`rows = 每 token 两行交错（E[k₃ᵢ]、E[k₄ᵢ]，共 ${S * 2} 行）——查出的行 === 表里对应行号的行（逐元素，无乘法）`
+		);
+		assert(
+			lk.result.data!.length === S && JSON.stringify(lk.result.shape) === JSON.stringify([S, 8]),
+			`e 只有一个矩阵 [${S}×8]：左 4 列 = 3-gram 头0、右 4 列 = 4-gram 头0（按列切分）`
+		);
+		const res = lk.result.data ?? [];
+		const ok = res.every((row, i) => row.every((v, d) => v === (d < 4 ? table[h[i][2]][d] : table[h[i][4]][d - 4])));
+		assert(ok, 'e[i] = [E[k₃ᵢ] | E[k₄ᵢ]] 逐元素成立（拼接不是累加：原样并排、不求和）');
+		assert(
+			!!lk.result.bands &&
+				JSON.stringify(lk.result.bands) ===
+					JSON.stringify([
+						{ axis: 'col', from: 0, to: 3, tone: '#38bdf8' },
+						{ axis: 'col', from: 4, to: 7, tone: '#fbbf24' }
+					]),
+			'e 上画了两条列带（蓝 = 3-gram 头0、琥珀 = 4-gram 头0）——"按列切分"直接框出来'
+		);
+		assert(
+			JSON.stringify(lk.table.realShape) === JSON.stringify([384006168, 256]),
+			'表标注了真实尺寸（384,006,168 行 × 256 维）'
+		);
+	}
+
+	// ── 步骤 4 wkv：kv = e·W 逐元素、三段布局 ──
+	console.log('    wkv 与门控：');
+	const mm = stepOf('engram-wkv')?.tensors[0];
+	if (mm?.kind === 'matmul') {
+		const a = mm.a.data!;
+		const b = mm.b.data!;
+		const out = mm.out.data!;
+		const ok = out.every((row, i) =>
+			row.every((v, j) => {
+				let s = 0;
+				for (let p = 0; p < a[0].length; p++) s += a[i][p] * b[p][j];
+				return Math.abs(v - s) < 1e-9;
+			})
+		);
+		assert(ok, 'kv = e · W_wkv 逐元素成立');
+		assert(
+			out.every((row) => row.length === 2 * 4 + D),
+			`kv 分段 = [key0 ${4} 维 | key1 ${4} 维 | value ${D} 维]（两流各一 key + 共享 value）`
+		);
+		assert(
+			(mm.out.label ?? '').includes(`key0（${4} 列）| key1（${4} 列）| 共享 value（${D} 列`),
+			`kv 标签写清各段列数（key0 ${4} 列 | key1 ${4} 列 | 共享 value ${D} 列；value 两流共用）`
+		);
+	}
+
+	// ── 步骤 5 打分链：x⊙key → Σ → ×rsqrt → σ（产出 gate）──
+	// tensors[0] 之后是打分链的 ewise + transform 链（sum 在下一页 engram-gate-mul）
+	const gMul = stepOf('engram-gate')?.tensors.find((t) => t.kind === 'ewise');
+	const gSig = stepOf('engram-gate')?.tensors.find((t) => t.kind === 'transform');
+	if (gMul?.kind === 'ewise' && gSig?.kind === 'transform') {
+		// key 从 kv 按流切：前 S 行 = key0（流 0）、后 S 行 = key1（流 1）
+		const kv = lt.engram!.kv;
+		const key = Array.from({ length: S * hc }, (_, i) => {
+			const k = Math.floor(i / S);
+			const t = i % S;
+			return kv[t].slice(k * 4, (k + 1) * 4);
+		});
+		const x4 = gMul.a.data!;
+		const xk = gMul.out.data!;
+		assert(
+			xk.every((row, i) => row.every((v, d) => v === x4[i][d] * key[i][d])) && x4.every((row) => row.length === 4),
+			'① x ⊙ key 逐元素（打分只看流前 4 维；key0 配流 0、key1 配流 1）'
+		);
+		const dotRaw = gSig.output.data!;
+		assert(
+			dotRaw.every((row, i) => row[0] === xk[i].reduce((a, b) => a + b, 0)),
+			'② Σ 行求和 → dot_raw（未归一化）'
+		);
+		const ex = lt.engram!.x;
+		const eps = cfg.hc_eps ?? 1e-6;
+		const dot = gSig.then?.result.data ?? [];
+		assert(
+			dot.length === S * hc &&
+				dot.every((row, i) => {
+					const rstdX = 1 / Math.sqrt(ex[i].reduce((s, v) => s + v * v, 0) / D + eps);
+					const rstdK = 1 / Math.sqrt(key[i].reduce((s, v) => s + v * v, 0) / 4 + eps);
+					return Math.abs(row[0] - dotRaw[i][0] * rstdX * rstdK * Math.pow(4, -0.5)) < 1e-9;
+				}),
+			'③ ×rsqrt 逐行归一化（rsqrt(x²)·rsqrt(key²)·√(1/4)，真实 sglang: dot·rstd）'
+		);
+		const gateCol = gSig.tail?.result.data ?? [];
+		assert(
+			gateCol.length === S * hc &&
+				gateCol.every((row, i) => row[0]! > 0 && row[0]! < 1 && Math.abs(row[0] - lt.engram!.gate[i]) < 1e-9),
+			`④ σ(copysign(√|dot|, dot)) → gate ∈ (0,1)（${gateCol.length} 行 = ${S} token × ${hc} 流），与 trace.gate 一致——软开关`
+		);
+	}
+
+	// ── 步骤 6 乘积 + 加回：gate ⊙ v → gate·v → +x → x'（同一个图，gate·v 只画一次）──
+	const gApp = stepOf('engram-gate-mul')?.tensors.find((t) => t.kind === 'ewise');
+	if (gApp?.kind === 'ewise' && gApp.then) {
+		const kv = lt.engram!.kv;
+		const g = lt.engram!.gate;
+		const gv = gApp.out.data!;
+		const vd = D; // 演示 VALUE_DIM = d_model
+		assert(
+			(gApp.a.data ?? []).every((row) => row.length === 1),
+			'gate 只保留一列（[16×1]，乘的时候广播到 8 列）'
+		);
+		assert(
+			gv.every((row, i) => row.every((v, d) => Math.abs(v - g[i] * kv[i % S][8 + d]) < 1e-9)),
+			'⑤ gate ⊙ v 逐元素（gate 单列广播 × 共享 value；v = kv 后 8 列按 token 广播到两流）'
+		);
+		// 第二段（then）：gate·v 只画一次，接着 +x → x'
+		assert(
+			gApp.then.op === '+' && gApp.then.term.name === 'x' && gApp.then.result.name === "x'",
+			"⑥ 乘积和加回在同一个 ewise 的 then 段（gate·v + x → x′，gate·v 只画一次）"
+		);
+		const x = gApp.then.term.data!;
+		const out = gApp.then.result.data!;
+		const ok = out.every((row, i) => row.every((v, d) => Math.abs(v - (x[i][d] + gv[i][d])) < 1e-9));
+		assert(ok, '⑦ x′ = x + gate·v 逐元素成立（加在每条流上）');
+		assert(
+			gApp.out.shape[0] === S * hc && gApp.out.shape[1] === D,
+			`乘积加回图是摊平的 (token, 流) 行（[${S * hc} × ${D}]）`
+		);
+	}
+
+	// ── 真实尺寸标注 ──
+	assert(
+		REAL_V4_1.engram_num_embeddings[0] === 384006168 && REAL_V4_1.engram_head_dim === 256,
+		'REAL_V4_1 标注了真实表尺寸（384,006,168 × 256，两张 ≈ 196B 参数）'
+	);
+	assert(
+		stepOf('engram-gate-mul')?.tensors.some(
+			(t) => t.kind === 'shape' && t.name === 'engram-gate-note' && (t.note ?? '').includes('arXiv:2601.07372') && (t.note ?? '').includes('Engram-27B 在第 5 层')
+		),
+		'乘积加回页（engram 最后一页）页首有论文标注（Engram-27B 第 5 层 ≈ MoE 基线第 12 层，来源 arXiv:2601.07372）'
 	);
 }
 
@@ -3562,6 +3861,11 @@ console.log('\n[内核机制：FlashAttention]');
 					`(${i},${j})：求完 m′ 先算 P̃，再算 P̃V`
 				);
 				assert(kinds.includes('pv'), `(${i},${j})：P̃V 是独立阶段`);
+				assert(kinds.includes('lsum'), `(${i},${j})：ℓ̃ = rowsum(P̃) 是独立阶段`);
+				assert(
+					kinds.indexOf('lsum') > kinds.indexOf('exp') && kinds.indexOf('lsum') < kinds.indexOf('pv'),
+					`(${i},${j})：先算 P̃，再逐列加行和 ℓ̃，再算 P̃V`
+				);
 				assert(
 					kinds.indexOf('pv') > kinds.indexOf('exp') && kinds.indexOf('pv') < kinds.indexOf('update'),
 					`(${i},${j})：P̃ 之后算 P̃V，再做 online 更新`
@@ -3576,6 +3880,38 @@ console.log('\n[内核机制：FlashAttention]');
 	assert(
 		[...program.masked].sort().join(',') === '0:0,1:1,2:2,3:3',
 		`只有对角线块需要 mask（${[...program.masked].sort().join(',')}）`
+	);
+
+	// lsum 页只对真正算的块出现：10 个块各一页；跳过的块没有
+	const lsumPhases = phases.filter((p) => p.kind === 'lsum');
+	assert(
+		lsumPhases.length === program.processed.size,
+		`每个要算的块都有一页 ℓ̃（${lsumPhases.length} 页 / ${program.processed.size} 块）`
+	);
+	assert(
+		lsumPhases.every((p) => p.q !== null && p.kv !== null && p.blockIndex !== null),
+		'ℓ̃ 页都带着当前 Q 块 / KV 块 / 块下标（页面据此取 P̃ 与 ℓ̃）'
+	);
+	// 逐列累加：4 列 1600ms、8 列 2560ms（块大小可调）
+	assert(
+		lsumPhases.every((p) => {
+			const b = t.blocks[p.blockIndex as number];
+			const cols = b.k1 - b.k0;
+			return p.durationMs === Math.max(1600, cols * 320);
+		}),
+		'ℓ̃ 页的时长按列数算（每列一个节拍，至少 1600ms）'
+	);
+	// 页面逐列累加的恒等式：加完最后一列 = ℓ̃
+	let worstRowSum = 0;
+	for (const b of t.blocks) {
+		for (let r = 0; r < b.q1 - b.q0; r++) {
+			const s = b.P[r].reduce((a, v) => a + v, 0);
+			worstRowSum = Math.max(worstRowSum, Math.abs(s - b.lTilde[r]));
+		}
+	}
+	assert(
+		worstRowSum < 1e-12,
+		`ℓ̃ 就是 P̃ 的逐行和（逐列累加的终点，最大偏差 ${worstRowSum.toExponential(1)}）`
 	);
 
 	// 归一化在**所有** Q/KV 循环之后，且只有一次
@@ -3647,24 +3983,36 @@ console.log('\n[阶段开关]');
 	// 关掉的阶段**根本不进流程**：步骤、流程图节点、总览都跟着消失。
 	// 因为没有任何跨阶段的 `{{step:...}}` 引用，所以关掉一整段不会把标签解析成 `?`。
 	const toggles = getFlow('llm').stageToggles ?? [];
-	assert(toggles.length === 5, `流程声明了 ${toggles.length} 个可开关的阶段`);
+	assert(toggles.length === 6, `流程声明了 ${toggles.length} 个可开关的阶段`);
 	assert(
-		toggles.map((t) => t.id).join(',') === 'embedding-lookup,attention,ffn-moe,residual,lm-head',
+		toggles.map((t) => t.id).join(',') === 'embedding-lookup,attention,ffn-moe,residual,engram,lm-head',
 		`阶段顺序与流程一致：${toggles.map((t) => t.title).join(' → ')}`
 	);
 	assert(
 		toggles.filter((t) => t.defaultOn).map((t) => t.id).join(',') === 'attention,ffn-moe',
-		`默认开的是 Attention / FFN-MoE（Embedding / Residual / LM Head 默认关）：${toggles
+		`默认开的是 Attention / FFN-MoE（Embedding / Residual / Engram / LM Head 默认关）：${toggles
 			.filter((t) => t.defaultOn)
 			.map((t) => t.title)
 			.join(' / ')}`
 	);
 
 	const allOn = buildLlmFlow({ attnId: 'mla', ffnId: 'auto', layer: MOE_LAYER });
+	// engram 只在 V4.1（cfg.engram_layer_ids 非空）的层 1 产出阶段——R1 流程没有它，
+	// 所以严格一一对应要拿"非 engram 的开关"来比（engram 的顺序由下面 V4.1 的断言盯）
 	assert(
-		allOn.stages.map((s) => s.id).join(',') === toggles.map((t) => t.id).join(','),
+		allOn.stages.map((s) => s.id).join(',') ===
+			toggles.filter((t) => t.id !== 'engram').map((t) => t.id).join(','),
 		'开关声明的 id 与真正产出的阶段 id 一一对应（不会写错 id）'
 	);
+	{
+		// V4.1 层 1：engram 阶段插在 attention 之前（真实：层输入流 → engram 注入 → pre-mix → 注意力）
+		const v41 = buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 1 });
+		assert(
+			v41.stages.map((s) => s.id).join(',') ===
+				'embedding-lookup,engram,attention,ffn-moe,residual,lm-head',
+			'V4.1 层 1 的流程顺序：Embedding → Engram → Attention → FFN → Residual → LM Head'
+		);
+	}
 	const total = allOn.steps.length;
 
 	// 逐个关掉：该阶段的步骤与流程图节点都要消失，其余保持不变。
@@ -3723,6 +4071,296 @@ console.log('\n[阶段开关]');
 	assert(
 		none.steps.length === 0 && none.stages.length === 0 && none.segments.length === 0,
 		'五个阶段全关掉时流程为空（步骤 / 节点 / 区间都是空的），不抛错'
+	);
+}
+
+console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
+{
+	// GDN 1+：每 4 层 3 层 GDN + 1 层全局 GQA（27B 主线；QSA 是 Flash-Next 的替换，v2）
+	const qw = (layer: number) =>
+		buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer });
+	const cfg = QWEN3_8_MODEL.cfg;
+	const S = cfg.seq_len;
+	const qk = cfg.gdn_qk_heads! * cfg.gdn_qk_head_dim!;
+	const vd = cfg.gdn_v_heads! * cfg.gdn_v_head_dim!;
+
+	console.log('    结构：');
+	assert(
+		QWEN3_8_MODEL.attnByLayer.join(',') === 'gdn,gdn,gdn,gattn',
+		`layer_types → 逐层 GDN / GDN / GDN / GAttn（一个周期；真实 16 × (3×linear → 1×full)）`
+	);
+	assert(
+		QWEN3_8_MODEL.attnChoices.length === 0,
+		'Qwen3.8 的注意力逐层固定、不给用户选'
+	);
+	assert(
+		attnIdFor(QWEN3_8_MODEL, 2, 'mla') === 'gdn',
+		'就算硬塞一个 attnId，逐层固定的层也仍然用自己的插件'
+	);
+	assert(
+		QWEN3_8_MODEL.ffnByLayer.every((id) => id === 'dense-ffn'),
+		'27B 全稠密 FFN（dense-ffn × 4，真实 SwiGLU 17408）'
+	);
+	assert(
+		!pluginsOf(R1_MODEL).includes('gdn') &&
+			!pluginsOf(R1_MODEL).includes('gattn') &&
+			!pluginsOf(V4_FLASH_MODEL).includes('gdn') &&
+			!pluginsOf(V4_1_FLASH_MODEL).includes('gattn'),
+		'gdn / gattn 只给 Qwen3.8 分配权重，旧模型连权重都不初始化'
+	);
+
+	const gdnDemo = qw(0);
+	const gattnDemo = qw(3);
+	assert(
+		gdnDemo.trace.layers.map((l) => l.attnId).join(',') === 'gdn,gdn,gdn,gattn',
+		`一次前向里四层各用各的注意力插件（${gdnDemo.trace.layers.map((l) => l.attnId).join(' / ')}）`
+	);
+	assert(
+		gdnDemo.trace.layers.every((l) => l.ffnId === 'dense-ffn'),
+		'四层都是 dense-ffn（没有 MoE 层）'
+	);
+	assert(
+		gdnDemo.model.residual === 'plain',
+		'27B 是普通残差（config 无 Gated Residual 字段，GR 是 Flash-Next 的）'
+	);
+	assert(
+		QWEN3_8_MODEL.layerTones?.join(',') === 'blue,blue,blue,purple' &&
+			QWEN3_8_MODEL.layerTones.length === QWEN3_8_MODEL.cfg.num_layers,
+		'检视层层 chip 色调 = GDN 蓝 ×3 / GAttn 紫 ×1（全 dense 没有 MoE 色，颜色区分落在注意力维度，对齐 DeepSeek 的"层有颜色"）'
+	);
+	for (const [label, d] of [
+		['GDN', gdnDemo],
+		['GAttn', gattnDemo]
+	] as const) {
+		assertMatmulShapes(d.steps, `Qwen3.8 ${label}`);
+		assertRefShapes(d.steps, `Qwen3.8 ${label}`);
+		assertRealShapes(d.steps, `Qwen3.8 ${label}`);
+		assertFormulas(d.steps, `Qwen3.8 ${label}`);
+		assertNoDuplicateMatrices(d.steps, `Qwen3.8 ${label}`);
+		assertCellSizes(d.steps, `Qwen3.8 ${label}`);
+		const blob = JSON.stringify(d.steps);
+		assert(
+			!blob.includes('{{step:') && !blob.includes('第 ? 步'),
+			`Qwen3.8 ${label}：跨步骤引用全部解析成功（没有残留占位符）`
+		);
+	}
+	assert(
+		gdnDemo.steps
+			.filter((s) => s.id.startsWith('gdn-'))
+			.map((s) => s.id)
+			.join(',') === 'gdn-qk,gdn-v,gdn-gates,gdn-pred,gdn-err,gdn-update,gdn-read',
+		'GDN 7 步：qk / v / gates / pred / err / update / read（pred / err / update 三页各是 8 轮循环，token-3 在第 3 轮自然出现）'
+	);
+	assert(
+		gattnDemo.steps
+			.filter((s) => s.id.startsWith('gattn-'))
+			.map((s) => s.id)
+			.join(',') === 'gattn-q,gattn-kv,gattn-score,gattn-mask-av,gattn-out',
+		'GAttn 5 步：q / kv / score / mask-av / out（MHA 同构，KV 合并成一步）'
+	);
+
+	// ── phase 分组：同行两条链，链间同步、链内先后 ──
+	{
+		const qkStep = gdnDemo.steps.find((s) => s.id === 'gdn-qk');
+		const units = qkStep ? animationUnits(qkStep) : [];
+		assert(
+			units.length === 2 && units[0].length === 2 && units[1].length === 2,
+			`gdn-qk：2 个动画单元（投影对 ${units[0]?.length ?? 0} 个先算、RoPE 对 ${units[1]?.length ?? 0} 个后算）——q 与 q_rope 横排相邻、动画链间同步`
+		);
+	}
+	{
+		const kvStep = gattnDemo.steps.find((s) => s.id === 'gattn-kv');
+		const units = kvStep ? animationUnits(kvStep) : [];
+		assert(
+			units.length === 2 && units[0].length === 2 && units[1].length === 1,
+			`gattn-kv：2 个动画单元（K/V 投影对 ${units[0]?.length ?? 0} 个先算、K 的 RoPE ${units[1]?.length ?? 0} 个后算）——K 与 K_rope 横排相邻、V 投影在链外`
+		);
+	}
+
+	// ── GDN 递推的数学正确性（对照 tech report §2.1.1 逐条） ──
+	console.log('    GDN 递推：');
+	const gt = gdnDemo.trace.layers[0].attention as GdnTrace;
+	const gdnW = initWeights(QWEN3_8_MODEL).slots['gdn'][0] as GdnWeights;
+	assert(
+		[gt.out, gt.qFlat, gt.kFlat, gt.vFlat, gt.yRows].every((m) => m.flat().every(Number.isFinite)),
+		'GDN 输出全有限（没有 NaN / Infinity 渗出来）'
+	);
+	assert(
+		gt.states.length === S + 1 &&
+			gt.states[0].flat().every((v) => v === 0) &&
+			gt.states[1].length === qk &&
+			gt.states[1][0].length === vd,
+		`状态从全 0 起步、${S + 1} 个快照、每份 [${qk} × ${vd}]（真实 [2048 × 6144]）`
+	);
+	assert(
+		gt.alpha.every((a) => a > 0 && a < 1) && gt.beta.every((b) => b > 0 && b < 1),
+		'α / β 都在 (0,1)（exp 压 decay、σ 压 delta）——数据依赖门控'
+	);
+	// 真实 GDN 门控公式（sglang fused_gdn_gating）：
+	//   g = -exp(A_log) * softplus(a + dt_bias);  alpha = exp(g);  beta = sigmoid(b)
+	{
+		const eALog = Math.exp(gdnW.A_log);
+		const sp = (x: number) => (x > 20 ? x : Math.log1p(Math.exp(x)));
+		const ok = gt.ab.every((row, t) => {
+			const g = -eALog * sp(row[0] + gdnW.dt_bias);
+			return (
+				Math.abs(gt.alpha[t] - Math.exp(g)) < 1e-12 &&
+				Math.abs(gt.beta[t] - 1 / (1 + Math.exp(-row[1]))) < 1e-12
+			);
+		});
+		assert(
+			ok && gt.decayLogits.every((d, t) => Math.abs(d - (gt.ab[t][0] + gdnW.dt_bias)) < 1e-12),
+			'α = exp(−exp(A_log)·softplus(a + dt_bias))、β = σ(b) 逐 token 与 sglang 公式一致'
+		);
+	}
+	for (let t = 0; t < S; t++) {
+		const a = gt.alpha[t];
+		const b = gt.beta[t];
+		const st = gt.states[t].map((row) => row.map((v) => v * a)); // S̃ = α·S
+		const pred = Array.from({ length: vd }, (_, j) =>
+			gt.kFlat[t].reduce((s, kv, p) => s + kv * st[p][j], 0)
+		);
+		const err = Array.from({ length: vd }, (_, j) => gt.vFlat[t][j] - pred[j]);
+		const delta = Array.from({ length: qk }, (_, p) => err.map((ej) => gt.kFlat[t][p] * ej));
+		const sNew = st.map((row, p) => row.map((v, j) => v + b * delta[p][j]));
+		const close = (a2: number[], b2: number[]) => a2.every((x, i) => Math.abs(x - b2[i]) < 1e-12);
+		assert(close(gt.preds[t][0], pred) && close(gt.errs[t][0], err), `token ${t}：预测 / 误差 = kᵀS̃ / v−p 一致`);
+		assert(
+			gt.deltas[t].every((row, p) => row.every((x, j) => Math.abs(x - delta[p][j]) < 1e-12)),
+			`token ${t}：delta 外积 Δ = k⊗e 一致`
+		);
+		assert(
+			gt.states[t + 1].every((row, p) => row.every((x, j) => Math.abs(x - sNew[p][j]) < 1e-12)),
+			`token ${t}：状态更新 = αS + β(k⊗e)（含遗忘门衰减）`
+		);
+		assert(
+			close(
+				gt.reads[t][0],
+				Array.from({ length: vd }, (_, j) =>
+					gt.qFlat[t].reduce((s, qv, p) => s + qv * sNew[p][j], 0)
+				)
+			),
+			`token ${t}：读出 = qᵀ·S_t（读的是含当前 token 的状态）`
+		);
+	}
+	assert(
+		gt.yRows.every((row, i) => row.every((x, j) => Math.abs(x - gt.reads[i][0][j]) < 1e-12)),
+		'Y = 8 个读出行摞成'
+	);
+	assert(
+		gt.out.every((row, i) =>
+			row.every((x, j) => Math.abs(x - matmul(gt.yRows, gdnW.W_o)[i][j]) < 1e-12)
+		),
+		'out = Y·W_o（输出投影回到 d_model）'
+	);
+
+	// ── 四页循环：pred / err / update / read 的 loop 视图数据与 trace 一致 ──
+	{
+		const loops = {
+			pred: gdnDemo.steps.find((s) => s.id === 'gdn-pred')?.tensors.find((t) => t.kind === 'loop'),
+			err: gdnDemo.steps.find((s) => s.id === 'gdn-err')?.tensors.find((t) => t.kind === 'loop'),
+			update: gdnDemo.steps.find((s) => s.id === 'gdn-update')?.tensors.find((t) => t.kind === 'loop'),
+			read: gdnDemo.steps.find((s) => s.id === 'gdn-read')?.tensors.find((t) => t.kind === 'loop')
+		};
+		for (const [k, v] of Object.entries(loops)) {
+			assert(
+				!!v && v.kind === 'loop',
+				`gdn-${k} 页是 8 轮循环视图（${v?.kind === 'loop' ? v.mode : '缺 loop 视图'}）`
+			);
+		}
+		const lp = loops as unknown as Record<string, Extract<NonNullable<typeof loops.pred>, { kind: 'loop' }>>;
+		assert(
+			lp.pred.mode === 'pred' && lp.err.mode === 'err' && lp.update.mode === 'update' && lp.read.mode === 'read',
+			'pred / err / update / read 四页分别是 pred / err / update / read 循环模式'
+		);
+		for (const [k, loop] of Object.entries(lp)) {
+			assert(loop.rounds.length === S, `gdn-${k}：${S} 轮（每 token 一轮）`);
+			const cells = phaseCells(loop);
+			assert(
+				cells.length === S && cells.every((c) => c === 1),
+				`gdn-${k}：按轮次切段（${S} 段 × ≥MIN_PHASE_MS，页时长 ${Math.round(stepDurationMs(gdnDemo.steps.find((s) => s.id === `gdn-${k}`)!) / 1000)}s）`
+			);
+		}
+		assert(
+			lp.pred.rounds.every(
+				(r, t) =>
+					JSON.stringify(r.inputs[0]?.data) === JSON.stringify(gt.kFlat[t]) &&
+					JSON.stringify(r.source?.data) === JSON.stringify(gt.states[t]) &&
+					JSON.stringify(r.transient?.data) === JSON.stringify(gt.preScaled[t]) &&
+					JSON.stringify(r.result?.data) === JSON.stringify(gt.preds[t][0]) &&
+					Math.abs((r.gate?.value ?? 0) - gt.alpha[t]) < 1e-12
+			),
+			'gdn-pred 每轮：k / S_{t−1} / S̃ / p / α 四矩阵都与 trace 一致（衰减链 S_{t−1}→×α→S̃ 保留）'
+		);
+		assert(
+			lp.err.rounds.every(
+				(r, t) =>
+					JSON.stringify(r.inputs[0]?.data) === JSON.stringify(gt.vFlat[t]) &&
+					JSON.stringify(r.inputs[1]?.data) === JSON.stringify(gt.preds[t][0]) &&
+					JSON.stringify(r.result?.data) === JSON.stringify(gt.errs[t][0]) &&
+					r.op === '−'
+			),
+			'gdn-err 每轮：v / p / e（v − p 逐元素相减）与 trace 一致'
+		);
+		assert(
+			lp.update.rounds.every(
+				(r, t) =>
+					JSON.stringify(r.inputs[0]?.data) === JSON.stringify(gt.errs[t][0]) &&
+					JSON.stringify(r.inputs[1]?.data) === JSON.stringify(gt.kFlat[t]) &&
+					JSON.stringify(r.source?.data) === JSON.stringify(gt.states[t]) &&
+					JSON.stringify(r.transient?.data) === JSON.stringify(gt.preScaled[t]) &&
+					JSON.stringify(r.delta?.data) === JSON.stringify(gt.deltas[t]) &&
+					JSON.stringify(r.scaled?.data) ===
+						JSON.stringify(gt.deltas[t].map((row) => row.map((v) => v * gt.beta[t]))) &&
+					Math.abs((r.gate?.value ?? 0) - gt.beta[t]) < 1e-12
+			),
+			'gdn-update 每轮：S_{t−1} / S̃ / e / k / Δ / β·Δ / β 七项都与 trace 一致（完整链 S_{t−1}→×α→S̃ + kᵀ⊗e→Δ→×β→βΔ → S_t）'
+		);
+		assert(
+			JSON.stringify(lp.update.states) === JSON.stringify(gt.states),
+			'gdn-update 常驻 S 帧 = trace.states（9 帧，含初始全 0）'
+		);
+		assert(
+			lp.update.state?.shape.join('×') === `${qk}×${vd}` &&
+				lp.update.state.data?.every((row) => row.every((v) => v === 0)),
+			`gdn-update 常驻 S [${qk}×${vd}] 初始全 0（线性注意力没有历史可压）`
+		);
+		assert(
+			lp.read.rounds.every(
+				(r, t) =>
+					JSON.stringify(r.inputs[0]?.data) === JSON.stringify(gt.qFlat[t]) &&
+					JSON.stringify(r.source?.data) === JSON.stringify(gt.states[t + 1]) &&
+					JSON.stringify(r.result?.data) === JSON.stringify(gt.reads[t][0])
+			),
+			'gdn-read 每轮：q_t / S_t / y_t（q_tᵀ·S_t）三要素都与 trace 一致'
+		);
+	}
+
+	// ── GAttn 的 GQA 结构 ─────────────────────────────
+	console.log('    GAttn（GQA）：');
+	const gat = gattnDemo.trace.layers[3].attention as GattnTrace;
+	assert(
+		gat.q.length === cfg.num_heads && gat.q[0][0].length === cfg.head_dim,
+		`Q = ${cfg.num_heads} 头 × ${cfg.head_dim} 维（真实 ${REAL_QWEN3_8.num_heads} 头 × ${REAL_QWEN3_8.head_dim} 维，加宽到 6144）`
+	);
+	assert(
+		gat.k.length === 1 && gat.v.length === 1,
+		`KV 只有 1 个头（真实 ${REAL_QWEN3_8.num_key_value_heads} 头）——${cfg.num_heads} 个 Q 头共用这一份`
+	);
+	assert(
+		gat.scores.length === cfg.num_heads &&
+			gat.scores.every((s) => s.length === S && s[0].length === S),
+		`${cfg.num_heads} 头的打分矩阵全是 [${S} × ${S}]`
+	);
+	assert(
+		[gat.out, ...gat.scores, ...gat.probs].flat(2).every(Number.isFinite),
+		'GAttn 输出与打分全有限'
+	);
+	const kvProj = initWeights(QWEN3_8_MODEL).slots['gattn'][3];
+	assert(
+		(kvProj as GattnWeights).W_k.length === cfg.d_model &&
+			(kvProj as GattnWeights).W_k[0].length === (cfg.num_key_value_heads ?? cfg.num_heads) * cfg.head_dim,
+		`W_k = [${cfg.d_model} × KV 维]（真实 [5120 × 1024]）——KV 只有 Q 总数的 1/${cfg.num_heads / (cfg.num_key_value_heads ?? 1)}`
 	);
 }
 

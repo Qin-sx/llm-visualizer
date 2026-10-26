@@ -64,8 +64,17 @@ export function initWeights(spec: ModelSpec = R1_MODEL, seed?: number): Weights 
 		// 换顺序会让所有已有插件的权重挪位，页面上的数字全要重测。
 		const rnd = mulberry32(streamSeed(s, owner.id));
 		const pack: unknown[] = [];
+		const engramLayers = new Set(cfg.engram_layer_ids ?? []);
 		for (let l = 0; l < cfg.num_layers; l++) {
-			const here = ffnIds.includes(owner.id) ? [owner.id] : attnIdsFor(spec, l);
+			// engram 只在 cfg 声明的层初始化（独立阶段，不是 attention / ffn 槽的插件）
+			const here =
+				owner.id === 'engram'
+					? engramLayers.has(l)
+						? ['engram']
+						: []
+					: ffnIds.includes(owner.id)
+						? [owner.id]
+						: attnIdsFor(spec, l);
 			if (here.includes(owner.id)) pack[l] = owner.makeWeights!(rnd, cfg, l);
 		}
 		slots[owner.id] = pack;

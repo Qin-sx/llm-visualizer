@@ -25,6 +25,8 @@
 	}: { view: SumView; progress?: number; compact?: boolean } = $props();
 
 	const rows = $derived(view.terms[0]?.data?.length ?? 0);
+	/** 这一项不重复画矩阵（由同行左边的另一块视图画，如 ewise 输出的 gate·v） */
+	const hiddenTerm = (name: string) => view.hiddenTermNames?.includes(name) ?? false;
 
 	// ── 两段的时长与时间边界（与页级时长共用一份计算） ──
 	const phaseMs = $derived(sumPhaseMs(view));
@@ -79,6 +81,10 @@
 	<div class="row" class:chained={!!view.then}>
 		<div class="terms">
 			{#each view.terms as term, j (term.name)}
+				{#if hiddenTerm(term.name)}
+					<!-- 矩阵由上面/左边的另一块视图画（如 ewise 输出的 gate·v）——**不画任何块**，
+					     "x + gate·v" 的 gate·v 就位在上面的视图里，detail 的数值照常显示 -->
+				{:else}
 				{#if j > 0}
 				<!--
 					两项是**各算各的**（不同专家各自的输出），这里只是把它们加起来——
@@ -90,7 +96,7 @@
 					<div class="head">
 						<span class="nm">{term.name}</span>
 						<span class="sz">[{term.shape.join(' × ')}]</span>
-						{#if hasWeights}<span class="w">× {fmtW(wOf(j, currentRow))}</span>{/if}
+						{#if hasWeights && wOf(j, currentRow) !== 1}<span class="w">× {fmtW(wOf(j, currentRow))}</span>{/if}
 					</div>
 					<div class="real">{realLabel(term) ?? '\u00a0'}</div>
 					<div class="src"><Emph text={term.label ?? '\u00a0'} /></div>
@@ -118,6 +124,7 @@
 						{/if}
 					</div>
 				</div>
+				{/if}
 			{/each}
 		</div>
 
@@ -193,7 +200,7 @@
 			<div class="detail-title">第 {currentRow} 行：</div>
 			{#each view.terms as term, j (term.name)}
 				<ValueRow
-					title={hasWeights ? `${term.name} × ${fmtW(wOf(j, currentRow))}` : term.name}
+					title={hasWeights && wOf(j, currentRow) !== 1 ? `${term.name} × ${fmtW(wOf(j, currentRow))}` : term.name}
 					data={term.data?.[currentRow] ?? []}
 				/>
 			{/each}

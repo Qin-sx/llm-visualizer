@@ -1,13 +1,14 @@
 <script lang="ts">
 	/**
 	 * 张量视图分发器：渲染层只认识 shape / row / matrix / tiles / bars / matmul /
-	 * mask / concat / transform / sum / lookup / kvcache 十二种，完全不知道它们来自哪个算子。
+	 * mask / concat / transform / sum / lookup / kvcache / loop 十三种，完全不知道它们来自哪个算子。
 	 *
 	 * `progress`（当前步内进度 0..1）会传给需要做动画的视图。
 	 */
 	import type { TensorView } from '$lib/core/types';
 	import ConcatView from './ConcatView.svelte';
 	import KvCacheView from './KvCacheView.svelte';
+	import LoopView from './LoopView.svelte';
 	import LookupView from './LookupView.svelte';
 	import MaskView from './MaskView.svelte';
 	import MatrixGrid from './MatrixGrid.svelte';
@@ -48,6 +49,7 @@
 		view.kind === 'sum' ||
 		view.kind === 'lookup' ||
 		view.kind === 'kvcache' ||
+		view.kind === 'loop' ||
 		view.kind === 'ewise' ||
 		// tiles 是"并排的几个小矩阵"（各头分数、复制出来的 K/V），
 		// 落在默认的 220px 网格列里会折成 3+1 两行，占满整行才排得开
@@ -108,6 +110,8 @@
 			highlightColProgress={view.animated ? progress : undefined}
 			highlightColRatio={view.highlightColRatio}
 			highlightColSteps={view.highlightColSteps}
+			highlightRowGroups={view.highlightRowGroups}
+			highlightRowProgress={view.animated ? progress : undefined}
 			scanRows={scanRows}
 		/>
 	{:else if view.kind === 'tiles'}
@@ -151,6 +155,8 @@
 		<LookupView {view} {progress} />
 	{:else if view.kind === 'kvcache'}
 		<KvCacheView {view} {progress} />
+	{:else if view.kind === 'loop'}
+		<LoopView {view} {progress} {compact} />
 	{/if}
 </div>
 

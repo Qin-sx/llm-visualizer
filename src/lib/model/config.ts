@@ -209,7 +209,7 @@ export const REAL_V4_FLASH = {
 } as const;
 
 /** 真实维度（界面上标注"真实 size 是多少、缩小了几倍"用） */
-export type RealDims = typeof REAL_R1 | typeof REAL_V4_FLASH | typeof REAL_V4_1;
+export type RealDims = typeof REAL_R1 | typeof REAL_V4_FLASH | typeof REAL_V4_1 | typeof REAL_QWEN3_8;
 
 /**
  * 一个**代表模型**：缩放配置 + 真实维度 + 逐层结构。
@@ -231,6 +231,12 @@ export interface ModelSpec {
 	attnChoices: string[];
 	/** 层选择器上每层的标注（如 `dense` / `MoE` / `SWA` / `C4` / `C128`） */
 	layerLabels: string[];
+	/**
+	 * 检视层层 chip 的色调（可选）：按层给颜色区分层类型（如 Qwen3.8 的 GDN 蓝 / GAttn 紫，
+	 * 对齐 DeepSeek 的"层有颜色"——但 Qwen3.8 全 dense 没有 MoE 层，颜色区分落在注意力维度）。
+	 * 值 = CSS 色调名（渲染成 `.layer-chip.tone-<名>`）。
+	 */
+	layerTones?: string[];
 	/**
 	 * 层选择器上的**分段标注**（可选）：在 `from` 号 chip 前面插一个分隔标签。
 	 * V4.1 的 CED 用它标"编码器段 / 解码器段"（demo：编码器 0-4、解码器 5-7）。
@@ -343,6 +349,11 @@ export const V4_1_CFG: ModelConfigLike & { seed: number } = {
 	top_k: 2,
 	n_hash_layers: 0,
 
+	// ── Engram（查表记忆）───────────────────────
+	engram_layer_ids: [1], // 真实 [1, 14]（都在编码器段）；演示只挂层 1
+	// 8 个 = seq_len；第 1 个 "The" 与第 7 个 "the" 做大小写对照（规范化后同 id → 同行号）
+	engram_tokens: ['The', 'quick', 'brown', 'fox', 'jumps', 'over', 'the', 'dog'],
+
 	seed: 42
 };
 
@@ -376,7 +387,15 @@ export const REAL_V4_1 = {
 	index_sources: [2, 8, 14, 20, 24, 28, 32, 36],
 	candidate_source: 20,
 	candidate_topk_blocks: 2048,
-	candidate_block_size: 8
+	candidate_block_size: 8,
+	// Engram（真实 config.json）：两张 ≈3.84 亿行 × 256 维 fp8 表 ≈ 98 GB/张（合计 ≈ 196B 参数）
+	engram_layer_ids: [1, 14],
+	engram_num_embeddings: [384006168, 384016682],
+	engram_head_dim: 256,
+	engram_max_ngram_size: 4,
+	engram_n_heads: 8,
+	engram_vocab_size: 16000000,
+	engram_compressed_vocab_size: 99092
 } as const;
 
 /** V4.1-Flash：全 MoE + CSA2（Full / Reindex / Reuse）逐层固定 */
@@ -417,7 +436,96 @@ export const V4_1_FLASH_MODEL: ModelSpec = {
 	residual: 'mhc'
 };
 
-export const MODELS: ModelSpec[] = [R1_MODEL, V4_FLASH_MODEL, V4_1_FLASH_MODEL];
+// ── Qwen3.8（GDN 1+ 混合注意力）────────────────────────────
+/**
+ * Qwen3.8-27B 的缩放版
+ *
+ *   `layer_types` 真实是 16 × (3 × linear_attention → 1 × full_attention) 共 64 层，
+ *   演示缩成 **4 层 = 一个周期**：层 0-2 是 GDN（Gated DeltaNet 线性注意力）、
+ *   层 3 是 Gated Attention（GQA 稠密全局层——27B 主线，QSA 是 Flash-Next 的替换，v2）。
+ *
+ * 结构保真的几个点：
+ *   ① GDN 状态 [2 × 4]：QK 1 头 × 2 维（行）、V 2 头 × 2 维（列）——
+ *      真实 [2048 × 6144]（16×128 / 48×128），**V 头数 > QK 头数**（真实 3:1，演示 2:1）；
+ *   ② 全局层 GQA：Q 头数 > KV 头数（真实 24/4 = 6:1，演示 2/1）；
+ *   ③ 真实 Q 投影把 5120 扩到 24×256=6144（注意力加宽），演示缩成 Q 总数 = d_model、标注真实；
+ *   ④ GDN 递推在 fp32 累加（`mamba_ssm_dtype: float32`，防误差累积）。
+ *
+ * 演示省略（标注真实）：GDN 输入的因果卷积（`linear_conv_kernel_dim: 4`）、
+ * 注意力的 swish 输出门（`attn_output_gate`）、partial-RoPE（真实 0.25，演示整维旋转）。
+ */
+export const QWEN3_8_CFG: ModelConfigLike & { seed: number } = {
+	seq_len: 8, // 与 V4.1 一致（GDN 要有历史可压；doc/13 §5 C1 全流程最宽 24 列，宽松）
+	vocab_size: 12,
+	causal: true,
+
+	num_layers: 4, // 一个周期（真实 64 = 16 周期）
+	d_model: 8,
+	first_k_dense: 4, // 27B 全稠密 FFN（真实 hidden 5120 / intermediate 17408，SwiGLU）
+
+	// ── GDN（线性注意力）──────────────
+	// 状态 = [gdn_qk_heads×gdn_qk_head_dim, gdn_v_heads×gdn_v_head_dim] = [1×2, 2×2] = [2 × 4]
+	gdn_qk_heads: 1,
+	gdn_qk_head_dim: 2,
+	gdn_v_heads: 2,
+	gdn_v_head_dim: 2,
+
+	// ── GAttn（GQA 全局注意力）────────
+	// Q 头 2 × 头维 4 = 8 = d_model；KV 1 头 × 4 = 4（真实 24 / 4，6:1）
+	num_heads: 2,
+	head_dim: 4,
+	num_key_value_heads: 1,
+	rope_theta: 10000000, // 真实 1e7
+
+	// ── FFN（全稠密，复用 dense-ffn）──
+	dense_intermediate: 8,
+	moe_intermediate: 4, // 类型要求（不用）
+	num_routed_experts: 4,
+	num_shared_experts: 1,
+	top_k: 2,
+
+	seed: 42
+};
+
+/** Qwen3.8-27B 真实 config（`model/qwen3.8-27B-fp8/config.json` 的 text_config，已逐字段核实） */
+export const REAL_QWEN3_8 = {
+	num_layers: 64,
+	d_model: 5120,
+	layout: '16 × (3 × (GDN→FFN) → 1 × (GAttn→FFN))',
+	gdn_qk_heads: 16,
+	gdn_qk_head_dim: 128, // 状态行 2048
+	gdn_v_heads: 48,
+	gdn_v_head_dim: 128, // 状态列 6144（= 3 × 状态行）
+	num_heads: 24,
+	num_key_value_heads: 4,
+	head_dim: 256, // 真实 Q 总数 24×256=6144 > hidden 5120（注意力加宽 1.2×）
+	rope_theta: 10000000,
+	partial_rotary_factor: 0.25, // RoPE 只转每头的 1/4（GDN 32/128、GAttn 64/256）
+	dense_intermediate: 17408, // SwiGLU
+	context: 262144, // 原生 256K，服务端 YaRN 可扩 1M
+	vocab_size: 248320, // LM Head（填充后）
+	mtp_layers: 1, // `mtp_num_hidden_layers: 1`，共享 embedding
+	attn_output_gate: 'swish', // "Gated Attention" 名称来源
+	linear_conv_kernel_dim: 4 // GDN 输入的因果卷积
+} as const;
+
+/** Qwen3.8（27B 结构）：全稠密 FFN + 混合注意力逐层固定（3 GDN + 1 GAttn） */
+export const QWEN3_8_MODEL: ModelSpec = {
+	id: 'qwen3.8',
+	name: 'Qwen3.8（27B 结构）',
+	desc: '64 层 "GDN 1+" 混合注意力：每 4 层里 3 层 Gated DeltaNet（线性注意力，固定大小状态、缓存不随序列涨）+ 1 层 Gated Attention（GQA 稠密全局层）。这里缩成 4 层 = 一个周期。27B 主线（QSA 是 Flash-Next 的替换，v2）。',
+	cfg: QWEN3_8_CFG,
+	real: REAL_QWEN3_8,
+	ffnByLayer: ['dense-ffn', 'dense-ffn', 'dense-ffn', 'dense-ffn'],
+	attnByLayer: ['gdn', 'gdn', 'gdn', 'gattn'],
+	attnChoices: [],
+	layerLabels: ['GDN', 'GDN', 'GDN', 'GAttn'],
+	// 全 dense 没有 MoE 层的颜色区分，用注意力类型上色：GDN 蓝（3 层"记"）、GAttn 紫（1 层"查"）
+	layerTones: ['blue', 'blue', 'blue', 'purple'],
+	residual: 'plain'
+};
+
+export const MODELS: ModelSpec[] = [R1_MODEL, V4_FLASH_MODEL, V4_1_FLASH_MODEL, QWEN3_8_MODEL];
 
 export function getModel(id: string): ModelSpec {
 	return MODELS.find((m) => m.id === id) ?? R1_MODEL;
@@ -434,7 +542,9 @@ export function pluginsOf(spec: ModelSpec): string[] {
 		...new Set([
 			...spec.ffnByLayer,
 			...spec.attnByLayer.filter((a): a is string => !!a),
-			...spec.attnChoices
+			...spec.attnChoices,
+			// V4.1 的 engram：cfg 声明了 engram 层才初始化（独立阶段，不在 attention / ffn 槽）
+			...(spec.cfg.engram_layer_ids?.length ? ['engram'] : [])
 		])
 	];
 }
@@ -468,4 +578,14 @@ export function attnIdFor(spec: ModelSpec, layer: number, choice: string): strin
 /** 某层的 FFN 插件 id */
 export function ffnIdFor(spec: ModelSpec, layer: number): string {
 	return spec.ffnByLayer[layer] ?? DEFAULT_FFN_BY_KIND[layerKind(spec.cfg, layer)];
+}
+
+/**
+ * 某一层的 engram 插件（`cfg.engram_layer_ids` 声明的层才有；其余层返回 `null`）。
+ *
+ * engram 不是 attention / FFN 槽的插件，而是"层输入流上的查表记忆注入"——
+ * 流程按这个 id 解析插件、forward 按它决定在哪层算，core 不出现 engram 名字。
+ */
+export function engramIdFor(spec: ModelSpec, layer: number): string | null {
+	return spec.cfg.engram_layer_ids?.includes(layer) ? 'engram' : null;
 }

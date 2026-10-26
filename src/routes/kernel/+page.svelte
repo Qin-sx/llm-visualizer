@@ -28,6 +28,7 @@
 	import KernelMatrix from '$lib/components/KernelMatrix.svelte';
 	import MatmulView from '$lib/components/MatmulView.svelte';
 	import RescaleView from '$lib/components/RescaleView.svelte';
+	import RowSumView from '$lib/components/RowSumView.svelte';
 	import TransformView from '$lib/components/TransformView.svelte';
 	import MaskView from '$lib/components/MaskView.svelte';
 	import PlayerBar from '$lib/components/Player.svelte';
@@ -108,6 +109,7 @@
 		mask: '掩码',
 		max: '求行最大值',
 		exp: '算 P̃ = exp(S−m̃)',
+		lsum: '算 ℓ̃ = rowsum(P̃)',
 		pv: '算 P̃V',
 		update: 'online 更新',
 		normalize: '归一化',
@@ -428,6 +430,7 @@
 		'    m′ = max(m, m̃)',
 		'    S̃ = S_ij − m̃',
 		'    P̃ = exp(S̃)',
+		'    ℓ̃ = rowsum(P̃)',
 		'    P̃V_j = P̃ · V_j',
 		'    ℓ, Õ_i ← online 更新',
 		'O = Õ / ℓ'
@@ -442,10 +445,11 @@
 			case 'mask': return [6];
 			case 'max': return [7, 8];
 			case 'exp': return [9, 10];
-			case 'pv': return [11];
-			case 'update': return [12];
+			case 'lsum': return [11];
+			case 'pv': return [12];
+			case 'update': return [13];
 			case 'normalize':
-			case 'final': return [13];
+			case 'final': return [14];
 		}
 	});
 
@@ -468,6 +472,8 @@
 				return '逐行取块内最大值 m̃，再和旧的 m 取 max 得到 m′；被 mask 的位置不参与。';
 			case 'exp':
 				return '先把 mask 后的 S 逐行减 m̃，再逐格取 exp：P̃ = exp(S − m̃)，mask 位置为 0。';
+			case 'lsum':
+				return '把 P̃ 一列一列加到行和里：ℓ̃ = Σ_c P̃[:,c]，每行一个数。被 mask 的位置是 0，不影响和；它和 m̃ 一样只是本块的局部量。';
 			case 'pv':
 				return `用上一页算出的 P̃，与 V_${p.kv} 相乘得到本块贡献 P̃V_j。`;
 			case 'update':
@@ -490,6 +496,8 @@
 				return '\\tilde m=\\mathrm{rowmax}(S_{ij}),\\quad m^{new}=\\max(m,\\tilde m)';
 			case 'exp':
 				return '\\tilde S=S_{ij}-\\tilde m,\\quad \\tilde P=\\exp(\\tilde S)';
+			case 'lsum':
+				return '\\tilde\\ell=\\mathrm{rowsum}(\\tilde P)=\\sum_{c}\\tilde P[:,c]';
 			case 'pv':
 				return '\\tilde P V_j=\\tilde P\\,V_j';
 			case 'update':
@@ -681,7 +689,7 @@
 						<h3>为什么必须分块</h3>
 						<p>
 							softmax 要整行才能算（全局 max 与 sum），但整行 S 是 O(N²) 的。online softmax
-							把"整行"换成一串<b>块内局部量</b>：每来一块，先算块内 <b>m̃、ℓ̃、P̃</b>，再用
+							把"整行"换成一串<b>块内局部量</b>：每来一块，先算块内 <b>m̃、P̃、ℓ̃</b>，再用
 							<b>e<sup>m−m′</sup></b> 把旧累加器缩一下、把新块加上去——旧块不用重看。
 						</p>
 					</div>
@@ -862,7 +870,23 @@
 				</p>
 				<div class="stats-row">
 					<ValueRow title="m̃（每行减去的基准）" data={b.mTilde} />
-					<ValueRow title="ℓ̃ = rowsum(P̃)" data={b.lTilde} />
+				</div>
+			{:else if phase.kind === 'lsum' && activeBlock}
+				{@const b = activeBlock}
+				<div class="block-info">
+					KV 块 <b>{b.j}</b> × Q 块 <b>{b.i}</b> · 把 P̃ 逐列加起来 → ℓ̃ = rowsum(P̃)
+				</div>
+				<div class="anim">
+					<RowSumView b={b} progress={phaseProgress} />
+				</div>
+				<p class="explain">
+					ℓ̃ 是<b>每行一个数</b>：P̃ 的第 c 列整体加到行和里，加完最后一列就是本块的行和。
+					被 mask 的位置 P̃ = 0，加进去也不影响；所以 ℓ̃ 和 m̃ 一样是<b>本块局部量</b>，
+					下一步 online 更新用 <i>e</i><sup>m̃−m′</sup> 把它并进全局 ℓ。
+				</p>
+				<div class="stats-row">
+					<ValueRow title="ℓ（旧的全局行和，待更新）" data={b.lOld} />
+					<ValueRow title="m̃（本块行最大，已算好）" data={b.mTilde} />
 				</div>
 			{:else if phase.kind === 'pv' && activeBlock}
 				{@const b = activeBlock}
@@ -878,12 +902,12 @@
 				</p>
 				<div class="stats-row">
 					<ValueRow title="m̃（P̃ 的行基准）" data={b.mTilde} />
-					<ValueRow title="ℓ̃ = rowsum(P̃)" data={b.lTilde} />
+					<ValueRow title="ℓ̃（上一页算好的行和）" data={b.lTilde} />
 				</div>
 			{:else if phase.kind === 'update' && activeBlock}
 				{@const b = activeBlock}
 				<div class="block-info">
-					KV 块 <b>{b.j}</b> × Q 块 <b>{b.i}</b> · 把本块贡献并进 Õ
+					KV 块 <b>{b.j}</b> × Q 块 <b>{b.i}</b> · 把本块贡献并进 Õ 与 ℓ
 				</div>
 				<div class="anim">
 					<RescaleView b={b} progress={phaseProgress} />
@@ -891,13 +915,14 @@
 				<p class="explain">
 					这一页分三段：① 旧累加器逐行乘 <i>e</i><sup>m−m′</sup>；② 本块贡献
 					<b>P̃Vⱼ = P̃ · V_j</b> 逐行乘 <i>e</i><sup>m̃−m′</sup>；③ 两项逐行相加得到 Õ′。
-					缩放因子是<b>每行一个数</b>，所以画成竖列与矩阵的行对齐。Õ 在本阶段从 HBM 读入、更新后写回。
+					上排的缩放因子是<b>每行一个数</b>，画成竖列与矩阵的行对齐；ℓ 走<b>同一组因子</b>，
+					在下排也分三块、各跟各的段：① <b>ℓ（旧）⊙ e^(m−m′)</b> → ② <b>ℓ̃ ⊙ e^(m̃−m′)</b>
+					→ ③ 相加得到 <b>ℓ′</b>（每行一个数，按行展开）。
+					Õ 在本阶段从 HBM 读入、更新后写回。
 				</p>
 				<div class="stats-row">
 					<ValueRow title="m̃（块内行最大）" data={b.mTilde} />
-					<ValueRow title="ℓ̃（块内行和）" data={b.lTilde} />
 					<ValueRow title="m′（更新后）" data={b.mNew} />
-					<ValueRow title="ℓ′（更新后）" data={b.lNew} />
 				</div>
 				<p class="explain">
 					<b>m′ = max(m, m̃)</b>。旧结果乘 <i>e</i><sup>m−m′</sup>、新块乘 <i>e</i><sup>m̃−m′</sup>，两个因子都 ≤ 1，

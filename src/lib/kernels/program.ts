@@ -11,6 +11,9 @@
  *       load Q_i, Õ_i            # 每个内层重读（FA1 的代价）
  *       S_ij = Q_i K_j^T / √d
  *       if 与因果线相交: mask
+ *       m̃ = rowmax(S_ij); m = max(m, m̃)
+ *       P̃ = exp(S_ij − m̃)
+ *       ℓ̃ = rowsum(P̃)               # 块内行和，独立演一页
  *       m, ℓ, Õ_i ← online update
  *       store Õ_i
  *   O = Õ / ℓ                    # 全部循环结束后一次
@@ -32,6 +35,7 @@ export type FlashPhaseKind =
 	| 'mask'
 	| 'max'
 	| 'exp'
+	| 'lsum'
 	| 'pv'
 	| 'update'
 	| 'normalize'
@@ -123,6 +127,16 @@ function maxMs(b: FlashBlock): number {
 /** S−m̃ 与 exp 两段动画（mask 已在上一阶段完成），至少 2400ms */
 function expMs(b: FlashBlock): number {
 	return Math.max(2400, (b.q1 - b.q0) * (b.k1 - b.k0) * 120);
+}
+/**
+ * ℓ̃ = rowsum(P̃)：逐列累加，每列一个节拍。
+ *
+ * 和求行最大值（max）对称：那边一行一个数、按行推进，这边**一列加一次**、
+ * 每行各攒一个和。4 列时至少 1600ms（每列 400ms），8 列时 2560ms。
+ */
+function lsumMs(b: FlashBlock): number {
+	const cols = b.k1 - b.k0;
+	return Math.max(1600, cols * 320);
 }
 /** P̃V_j = P̃·V_j */
 function pvMs(b: FlashBlock): number {
@@ -268,6 +282,12 @@ function buildFa1(trace: FlashTrace): FlashProgram {
 				kind: 'exp',
 				...innerBase,
 				durationMs: expMs(b)
+			});
+			push({
+				id: `lsum-${j}-${i}`,
+				kind: 'lsum',
+				...innerBase,
+				durationMs: lsumMs(b)
 			});
 			push({
 				id: `pv-${j}-${i}`,
