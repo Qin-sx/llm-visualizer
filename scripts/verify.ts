@@ -52,6 +52,22 @@ import type { MlaAbsorbTrace } from '../src/lib/slots/attention/absorb';
 import type { HybridTrace } from '../src/lib/slots/attention/hybrid';
 import type { Step, MatRef } from '../src/lib/core/types';
 import type { MoeTrace, MoeWeights } from '../src/lib/slots/ffn-moe/deepseek-moe';
+import { PARALLEL_CFG, TP_CHOICES, headsPerRank, moeInterPerRank } from '../src/lib/parallel/config';
+import {
+	attnParams,
+	attnParamsFull,
+	buildAttentionTp,
+	kvElements,
+	kvElementsFull
+} from '../src/lib/parallel/attention-tp';
+import {
+	buildMoeTp,
+	busiestExpert,
+	moeParamsFull,
+	moeParamsPerRank
+} from '../src/lib/parallel/moe-tp';
+import { buildParallelProgram, cursorAt } from '../src/lib/parallel/program';
+import { createParallelPlayer } from '../src/lib/parallel/player';
 
 function assert(cond: unknown, msg: string) {
 	if (!cond) throw new Error('✗ ' + msg);
@@ -3716,5 +3732,181 @@ assert(
 	JSON.stringify(again.trace.layers[MOE_LAYER].ffn) === JSON.stringify(moe),
 	'固定 seed：重复运行结果完全一致'
 );
+
+// ── 并行机制：Attention TP / MoE TP ─────────────────────────
+console.log('\n[并行机制：分片与恒等式]');
+{
+	const near = (a: number, b: number, eps = 1e-9) => Math.abs(a - b) <= eps;
+	const matNear = (a: number[][], b: number[][], eps = 1e-9) => {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i].length !== b[i].length) return false;
+			for (let j = 0; j < a[i].length; j++) if (!near(a[i][j], b[i][j], eps)) return false;
+		}
+		return true;
+	};
+	const sliceEq = (shard: number[][], full: number[][], r0: number, r1: number, col: boolean) => {
+		if (shard.length !== (col ? full.length : r1 - r0)) return false;
+		for (let i = 0; i < shard.length; i++) {
+			const src = col ? full[i].slice(r0, r1) : full[r0 + i];
+			if (shard[i].length !== src.length) return false;
+			for (let j = 0; j < shard[i].length; j++) if (!near(shard[i][j], src[j])) return false;
+		}
+		return true;
+	};
+
+	for (const tp of TP_CHOICES) {
+		const a = buildAttentionTp(PARALLEL_CFG, tp);
+		const H = PARALLEL_CFG.num_heads;
+		const hp = headsPerRank(PARALLEL_CFG, tp);
+		assert(a.ranks.length === tp, `Attention TP=${tp}：正好 ${tp} 个 rank`);
+		assert(
+			a.ranks.every((r) => r.heads.length === hp),
+			`Attention TP=${tp}：每卡 ${hp} 个头（${H}/${tp}）`
+		);
+		assert(
+			a.ranks.every((r) => sliceEq(r.Wq, a.weights.Wq, r.col[0], r.col[1], true)),
+			`Attention TP=${tp}：W_Q 分片是完整权重的列切片`
+		);
+		assert(
+			a.ranks.every((r) => sliceEq(r.Wo, a.weights.Wo, r.row[0], r.row[1], false)),
+			`Attention TP=${tp}：W_O 分片是完整权重的行切片`
+		);
+		assert(
+			a.ranks.every((r) => r.local.every((h) => matNear(h.o, a.headOut[h.h]))),
+			`Attention TP=${tp}：每卡本地头输出 = 完整计算的对应头`
+		);
+		assert(
+			a.reduceErr < 1e-9,
+			`Attention TP=${tp}：Σ partial = 完整输出（max |Δ| = ${a.reduceErr.toExponential(1)}）`
+		);
+		assert(
+			attnParams(a) * tp === attnParamsFull(a),
+			`Attention TP=${tp}：每卡参数 × ${tp} = 完整参数`
+		);
+		assert(
+			kvElements(a) * tp === kvElementsFull(a),
+			`Attention TP=${tp}：每卡 KV cache × ${tp} = 完整 KV cache`
+		);
+		if (tp === 1) {
+			assert(
+				a.ranks.length === 1 && matNear(a.reduced, a.out),
+				'Attention TP=1：单卡路径与完整计算逐元素相同'
+			);
+		}
+	}
+
+	for (const tp of TP_CHOICES) {
+		const m = buildMoeTp(PARALLEL_CFG, tp);
+		const mp = moeInterPerRank(PARALLEL_CFG, tp);
+		assert(m.ranks.length === tp, `MoE TP=${tp}：正好 ${tp} 个 rank`);
+		assert(
+			m.experts.every((e) => e.tokens.length > 0),
+			`MoE TP=${tp}：${m.experts.length} 个专家都分到了 token（路由没有空专家）`
+		);
+		assert(
+			m.ranks.every((r) =>
+				r.expertShards.every((s, e) =>
+					sliceEq(s.Wup, m.weights.experts[e].Wup, r.rank * mp, (r.rank + 1) * mp, true)
+				)
+			),
+			`MoE TP=${tp}：W_up 分片是完整权重的列切片`
+		);
+		assert(
+			m.ranks.every((r) =>
+				r.expertShards.every((s, e) =>
+					sliceEq(s.Wdown, m.weights.experts[e].Wdown, r.rank * mp, (r.rank + 1) * mp, false)
+				)
+			),
+			`MoE TP=${tp}：W_down 分片是完整权重的行切片`
+		);
+		for (const e of m.experts) {
+			const sum = e.O.map((row) => row.map(() => 0));
+			for (const r of m.ranks) {
+				const part = r.expertShards[e.e].partial;
+				for (let i = 0; i < sum.length; i++)
+					for (let j = 0; j < sum[i].length; j++) sum[i][j] += part[i][j];
+			}
+			assert(matNear(sum, e.O), `MoE TP=${tp}：E${e.e} 的各卡部分和 = 该专家完整输出`);
+		}
+		assert(
+			m.routedErr < 1e-9 && m.outErr < 1e-9,
+			`MoE TP=${tp}：Σ rank 输出 = 完整 y（routed ${m.routedErr.toExponential(1)} / y ${m.outErr.toExponential(1)}）`
+		);
+		assert(
+			moeParamsPerRank(m) * tp === moeParamsFull(m),
+			`MoE TP=${tp}：每卡专家参数 × ${tp} = 完整参数`
+		);
+		assert(
+			m.topkIdx.every((idx, t) => idx.reduce((s, e) => s + m.g[t][e], 0) > 0),
+			`MoE TP=${tp}：每行 top-k 门控权重非零`
+		);
+		assert(busiestExpert(m).tokens.length > 0, `MoE TP=${tp}：演示用的专家有 token`);
+	}
+
+	// 确定性：同一份配置重复构建，数字完全一致
+	const a2a = buildAttentionTp(PARALLEL_CFG, 2);
+	const a2b = buildAttentionTp(PARALLEL_CFG, 2);
+	assert(
+		JSON.stringify(a2a.out) === JSON.stringify(a2b.out),
+		'并行板块固定 seed：Attention TP=2 重复运行一致'
+	);
+	const m2a = buildMoeTp(PARALLEL_CFG, 2);
+	const m2b = buildMoeTp(PARALLEL_CFG, 2);
+	assert(JSON.stringify(m2a.out) === JSON.stringify(m2b.out), '并行板块固定 seed：MoE TP=2 重复运行一致');
+}
+
+console.log('\n[并行机制：时间轴与播放器]');
+{
+	for (const kind of ['attention', 'moe'] as const) {
+		for (const tp of TP_CHOICES) {
+			const a = buildAttentionTp(PARALLEL_CFG, tp);
+			const m = buildMoeTp(PARALLEL_CFG, tp);
+			const prog = buildParallelProgram(kind, tp, PARALLEL_CFG, a, m);
+			const ids = prog.phases.map((p) => p.id);
+			assert(new Set(ids).size === ids.length, `${kind} TP=${tp}：页 id 不重复`);
+			assert(prog.phases.length > 0, `${kind} TP=${tp}：有 ${prog.phases.length} 页`);
+			assert(
+				prog.phases.every((p) => p.durationMs > 0),
+				`${kind} TP=${tp}：每页时长都 > 0`
+			);
+			let t = 0;
+			let contiguous = true;
+			for (const p of prog.phases) {
+				if (p.startMs !== t) contiguous = false;
+				t += p.durationMs;
+			}
+			assert(
+				contiguous && t === prog.totalMs,
+				`${kind} TP=${tp}：页首尾相接，总时长 = 末页结束（${prog.totalMs}ms）`
+			);
+			assert(cursorAt(prog.phases, 0).phase.id === ids[0], `${kind} TP=${tp}：t=0 落在第一页`);
+			assert(
+				cursorAt(prog.phases, prog.totalMs).phase.id === ids[ids.length - 1],
+				`${kind} TP=${tp}：t=total 落在最后一页`
+			);
+			assert(
+				prog.phases.every((p) => cursorAt(prog.phases, p.startMs).phase.id === p.id),
+				`${kind} TP=${tp}：每页起点都能精确落回该页`
+			);
+
+			let cur = cursorAt(prog.phases, 0);
+			const player = createParallelPlayer(
+				prog,
+				(c) => (cur = c),
+				() => {}
+			);
+			player.nextPhase();
+			assert(cur.phase.id === ids[1], `${kind} TP=${tp}：nextPhase 前进一页`);
+			player.prevPhase();
+			assert(cur.phase.id === ids[0], `${kind} TP=${tp}：prevPhase 退回一页`);
+			player.seekPhase(ids[ids.length - 1]);
+			assert(cur.phase.id === ids[ids.length - 1], `${kind} TP=${tp}：seekPhase 精确跳页`);
+			player.restart();
+			assert(cur.phase.id === ids[0], `${kind} TP=${tp}：restart 回到第一页`);
+			player.destroy();
+		}
+	}
+}
 
 console.log('\n全部检查通过 ✓\n');

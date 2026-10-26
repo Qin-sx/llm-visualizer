@@ -19,7 +19,8 @@
 		onNext,
 		onRestart,
 		onSeek,
-		onSpeed
+		onSpeed,
+		hint = '单页调速请用页面上的 ▶'
 	}: {
 		playing: boolean;
 		progress: number;
@@ -34,6 +35,8 @@
 		onRestart: () => void;
 		onSeek: (ratio: number) => void;
 		onSpeed: (v: number) => void;
+		/** 进度条右侧的提示语（并行机制的页级控制只有"重播本页"，需要换一句） */
+		hint?: string;
 	} = $props();
 
 	const speeds = [0.5, 1, 1.5, 2];
@@ -59,7 +62,7 @@
 		/>
 		<div class="meta">
 			<span>拖动可跳到任意位置</span>
-			<span class="hint">单页调速请用页面上的 ▶</span>
+			<span class="hint">{hint}</span>
 		</div>
 	</div>
 
