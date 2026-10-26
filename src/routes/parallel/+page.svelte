@@ -231,13 +231,19 @@
 	}
 	.hdr-right {
 		display: flex;
-		flex-direction: column;
-		align-items: flex-end;
-		gap: 0.35rem;
+		align-items: center;
+		gap: 0.6rem;
+		flex-wrap: wrap;
+		justify-content: flex-end;
 	}
 	.badge {
-		font-size: 0.62rem;
-		color: #94a3b8;
+		font-size: 0.68rem;
+		padding: 0.25rem 0.6rem;
+		border-radius: 999px;
+		background: #eef2ff;
+		color: #4338ca;
+		border: 1px solid #c7d2fe;
+		white-space: nowrap;
 	}
 	.lead {
 		background: #fff;
