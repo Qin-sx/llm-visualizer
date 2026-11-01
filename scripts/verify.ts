@@ -70,6 +70,20 @@ import {
 } from '../src/lib/parallel/moe-tp';
 import { buildParallelProgram, cursorAt } from '../src/lib/parallel/program';
 import { createParallelPlayer } from '../src/lib/parallel/player';
+import {
+	CHIPS,
+	CHIP_ORDER,
+	capOf,
+	coreSummary,
+	mmaIssues,
+	tileFit,
+	ridgePoint,
+	tileMicros,
+	bcLimit,
+	nominalAI,
+	tileFlops
+} from '../src/lib/hw/chips';
+import { FIGURES, figuresFor } from '../src/lib/hw/sources';
 
 function assert(cond: unknown, msg: string) {
 	if (!cond) throw new Error('✗ ' + msg);
@@ -4545,6 +4559,67 @@ console.log('\n[并行机制：时间轴与播放器]');
 			player.destroy();
 		}
 	}
+}
+
+
+// ---------------------------------------------------------------------------
+// 硬件机制页（/hardware）：数据表与纯函数的口径核对。
+//
+// 这些数字是数据表与公式的交叉校验；改数据表时这里先炸，
+// 避免"页面上的数"和"文档里的数"各走各的。
+{
+	const d = 128;
+	// 一条 matmul 的指令数 = ⌈Br/m⌉·⌈Bc/n⌉·⌈d/k⌉
+	assert(mmaIssues(CHIPS.a100, 128, 128, d).perMatmul === 1024, 'A100：128³ tile 单 matmul 1024 条 m16n8k16');
+	assert(mmaIssues(CHIPS.h100, 128, 128, d).perMatmul === 16, 'H100：128³ tile 单 matmul 16 条 wgmma');
+	assert(mmaIssues(CHIPS.b200, 128, 128, d).perMatmul === 8, 'B200：128³ tile 单 matmul 8 条 tcgen05');
+	assert(mmaIssues(CHIPS.a910b, 128, 128, d).perMatmul === 512, '910B：128³ tile 单 matmul 512 次 Cube 迭代');
+	assert(mmaIssues(CHIPS.a950, 256, 128, d).perMatmul === 1024, '950：256×128 tile 单 matmul 1024 次 Cube 迭代');
+	assert(tileFlops(128, 128, d) === 4 * 128 * 128 * d, 'tile 浮点 = 4·Br·Bc·d');
+
+	// 容量：GPU 只算 smem；昇腾要 L0C 和 UB 同时放得下
+	const a100Fit = tileFit(CHIPS.a100, 128, 128, d);
+	assert(a100Fit.ok && a100Fit.rows[0].usedKB === 96, 'A100：128×128×128 的 smem = 96KB，放得下');
+	assert(!tileFit(CHIPS.a100, 256, 256, d).ok, 'A100：256×256 的 smem 240KB > 164KB，放不下');
+	assert(tileFit(CHIPS.h100, 128, 128, d).ok && tileFit(CHIPS.h100, 128, 256, d).ok, 'H100：128×256 的 smem 160KB ≤ 228KB');
+	const a910Big = tileFit(CHIPS.a910b, 256, 128, d);
+	assert(!a910Big.ok && a910Big.firstFail === 'ub', '910B：256×128 先撞 UB（256KB > 192KB）');
+	assert(tileFit(CHIPS.a910b, 128, 128, d).ok, '910B：128×128 的 L0C 64KB / UB 128KB 都放得下');
+
+	// 平衡点、单核耗时、Bc 上限、名义 AI
+	assert(Math.abs(ridgePoint(CHIPS.a100) - 153) < 0.5, 'A100 平衡点 ≈ 153 FLOP/B');
+	assert(Math.abs(ridgePoint(CHIPS.h100) - 295) < 0.5, 'H100 平衡点 ≈ 295 FLOP/B');
+	assert(Math.abs(tileMicros(CHIPS.a100, 128, 128, d) - 2.9) < 0.05, 'A100：128³ tile 单核 ≈ 2.90 µs');
+	assert(Math.abs(tileMicros(CHIPS.a950, 128, 128, d) - 0.62) < 0.02, '950P：128³ tile 单核 ≈ 0.62 µs');
+	assert(bcLimit(CHIPS.a100, 128, d) === 264, 'A100：Br=128 时 Bc 上限 264');
+	assert(bcLimit(CHIPS.a910b, 128, d) === 960, '910B：Br=128 时 Bc 上限 960（按 L1）');
+	assert(Math.abs(nominalAI() - 83.6) < 0.1, '本 tile 名义 AI ≈ 83.6 FLOP/B');
+
+	// 页面（非算例）用到的形状：每颗芯片都要能画出阶梯、报出核数与单核峰值
+	for (const id of CHIP_ORDER) {
+		const c = CHIPS[id];
+		assert(c.memLevels.some((m) => m.kind === 'compute'), `${c.short}：阶梯里至少有一个计算单元`);
+		assert(c.memLevels.length >= 5, `${c.short}：存储阶梯至少 5 个节点`);
+		assert(capOf(c, 'gm')! > 0 && !!coreSummary(c), `${c.short}：显存与核心规模都有值`);
+		assert(
+			c.ladderIds.length >= 3 && c.ladderIds.every((id) => c.memLevels.some((m) => m.id === id)),
+			`${c.short}：规格表的阶梯节点都在数据表里`
+		);
+	}
+	assert(FIGURES.length >= 10 && FIGURES.every((f) => f.credit && f.url), '原图清单：每条都有署名与出处');
+	assert(figuresFor('a100').length >= 2 && figuresFor('b200').length >= 2, 'A100/B200：整卡 + SM 两张都在');
+	assert(figuresFor('a950').length >= 3, '950：官方 AI Core 图、白皮书微观图、Vector、封装共 4 张（≥3 即通过）');
+	assert(
+		figuresFor('a950')[0].id === 'a950-core-official',
+		'950：官方图排在第一位'
+	);
+	for (const id of CHIP_ORDER) {
+		assert(figuresFor(id).length >= 1, `${CHIPS[id].short}：至少有一张可展示的结构图`);
+	}
+	assert(
+		new Set(FIGURES.map((f) => f.id)).size === FIGURES.length,
+		'原图清单：id 不重复（锚点才不会串）'
+	);
 }
 
 console.log('\n全部检查通过 ✓\n');
