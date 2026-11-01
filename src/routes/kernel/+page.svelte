@@ -32,6 +32,7 @@
 	import TransformView from '$lib/components/TransformView.svelte';
 	import MaskView from '$lib/components/MaskView.svelte';
 	import PlayerBar from '$lib/components/Player.svelte';
+	import KernelLinearTab from '$lib/components/KernelLinearTab.svelte';
 	import type {
 		MatmulView as MatmulViewSpec,
 		TransformView as TransformViewSpec,
@@ -49,6 +50,8 @@
 	 * 毫无意义，塞进「Attention 实现」下拉只会把两种认知混在一页。
 	 */
 	let cfg = $state<FlashCfg>({ ...FLASH_DEFAULT });
+	/** 页内 tab：FlashAttention / Linear vs MHA */
+	let tab = $state<'fa' | 'linear'>('fa');
 	// SSR 首屏也要有内容：同步算一次 trace 与 FA1 循环程序
 	// svelte-ignore state_referenced_locally
 	let trace = $state<FlashTrace>(computeFlash(cfg));
@@ -529,6 +532,12 @@
 		</div>
 	</header>
 
+	<div class="ktabs">
+		<button class:on={tab === 'fa'} onclick={() => (tab = 'fa')}>FlashAttention</button>
+		<button class:on={tab === 'linear'} onclick={() => (tab = 'linear')}>Linear vs MHA</button>
+	</div>
+
+	{#if tab === 'fa'}
 	<section class="lead">
 		<p>
 			标准注意力把 <b>S、P 两个 N×N 矩阵</b>写进显存再读回来；FlashAttention 不要这两个矩阵——
@@ -1080,9 +1089,36 @@
 			}}
 		/>
 	</footer>
+	{:else}
+	<KernelLinearTab />
+	{/if}
 </main>
 
 <style>
+	.ktabs {
+		display: inline-flex;
+		align-self: flex-start;
+		padding: 2px;
+		border: 1px solid #e2e8f0;
+		border-radius: 999px;
+		background: #f8fafc;
+	}
+	.ktabs button {
+		padding: 0.24rem 0.8rem;
+		border: 0;
+		border-radius: 999px;
+		background: transparent;
+		font-size: 0.72rem;
+		color: #64748b;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.ktabs button.on {
+		background: #fff;
+		color: #3730a3;
+		font-weight: 600;
+		box-shadow: 0 1px 2px rgb(15 23 42 / 0.08);
+	}
 	main {
 		max-width: 1240px;
 		margin: 0 auto;

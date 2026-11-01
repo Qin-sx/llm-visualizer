@@ -43,7 +43,7 @@ import {
 	viewDurationMs
 } from '../src/lib/core/steps';
 import { createPlayer } from '../src/lib/core/timeline';
-import { matmul, ropeApply, silu, softmaxRow } from '../src/lib/core/mat';
+import { matmul, ropeApply, silu, softmaxRow, transpose } from '../src/lib/core/mat';
 import { realLabel } from '../src/lib/components/realShape';
 import { initWeights } from '../src/lib/model/init';
 import type { MhaTrace } from '../src/lib/slots/attention/mha';
@@ -70,6 +70,21 @@ import {
 } from '../src/lib/parallel/moe-tp';
 import { buildParallelProgram, cursorAt } from '../src/lib/parallel/program';
 import { createParallelPlayer } from '../src/lib/parallel/player';
+import {
+	computeLinear,
+	linearStateElems,
+	mhaCacheElems,
+	phiApply,
+	type PhiKind
+} from '../src/lib/kernels/linear';
+import {
+	buildGdnProgram,
+	buildLinearProgram,
+	buildMhaProgram,
+	cursorAt as linearCursorAt,
+	createLinearPlayer,
+	type LinearProgram
+} from '../src/lib/kernels/linearProgram';
 
 function assert(cond: unknown, msg: string) {
 	if (!cond) throw new Error('✗ ' + msg);
@@ -4545,6 +4560,199 @@ console.log('\n[并行机制：时间轴与播放器]');
 			player.destroy();
 		}
 	}
+}
+
+console.log('\n[Linear vs MHA 对比页]');
+{
+	const matNear = (a: number[][], b: number[][], eps = 1e-9) => {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i].length !== b[i].length) return false;
+			for (let j = 0; j < a[i].length; j++) {
+				if (Math.abs(a[i][j] - b[i][j]) > eps) return false;
+			}
+		}
+		return true;
+	};
+
+	for (const phi of ['identity', 'elu1'] as const) {
+		const tr = computeLinear({ N: 6, d: 2, phi, causal: true, seed: 7 });
+		const { Q, K, V, Sraw, S, P, O } = tr;
+		const scale = 1 / Math.sqrt(2);
+
+		// ── MHA 侧：Sraw = QKᵀ（点积不缩放），S = Sraw × 1/√d + 因果掩码 ──
+		assert(Sraw.length === 6 && Sraw[0].length === 6, `${phi}：Sraw 是 6×6`);
+		let dotErr = 0;
+		let scaleErr = 0;
+		for (let i = 0; i < 6; i++) {
+			for (let j = 0; j < 6; j++) {
+				let s = 0;
+				for (let p = 0; p < 2; p++) s += Q[i][p] * K[j][p];
+				dotErr = Math.max(dotErr, Math.abs(Sraw[i][j] - s));
+				if (j > i) {
+					assert(!Number.isFinite(S[i][j]), `${phi}：S 上三角是 −∞（因果）`);
+				} else {
+					scaleErr = Math.max(scaleErr, Math.abs(S[i][j] - Sraw[i][j] * scale));
+				}
+			}
+		}
+		assert(dotErr < 1e-9, `${phi}：Sraw = QKᵀ 逐元素一致（点积不缩放）`);
+		assert(scaleErr < 1e-9, `${phi}：S = Sraw × 1/√d 逐元素一致（掩码后）`);
+
+		// ── MHA 侧：P 是掩码行 softmax、行和 = 1、掩码位置为 0 ──
+		for (let i = 0; i < 6; i++) {
+			const valid = Array.from({ length: i + 1 }, (_, j) => S[i][j]);
+			const m = Math.max(...valid);
+			const rowSum = valid.reduce((acc, v) => acc + Math.exp(v - m), 0);
+			for (let j = 0; j <= i; j++) {
+				const expect = Math.exp(S[i][j] - m) / rowSum;
+				assert(Math.abs(P[i][j] - expect) < 1e-9, `${phi}：P 第 ${i} 行是行 softmax`);
+			}
+			for (let j = i + 1; j < 6; j++) assert(P[i][j] === 0, `${phi}：P 掩码位置为 0`);
+			assert(
+				Math.abs(P[i].slice(0, i + 1).reduce((a, b) => a + b, 0) - 1) < 1e-9,
+				`${phi}：P 第 ${i} 行行和 = 1`
+			);
+		}
+
+		// ── MHA 侧：O = P·V ──
+		assert(matNear(O, matmul(P, V)), `${phi}：O = P·V 逐元素一致`);
+
+		// ── Linear 侧：矩阵形式（乘法顺序变了：先 φ(K)ᵀ·V，再 φ(Q)·Y）──
+		assert(tr.Y.length === 2 && tr.Y[0].length === 2, `${phi}：Y 是 2×2（恒定）`);
+		assert(matNear(tr.Y, matmul(tr.phiKt, tr.V)), `${phi}：Y = φ(K)ᵀ·V`);
+		assert(matNear(tr.Olin, matmul(tr.phiQ, tr.Y)), `${phi}：Olin = φ(Q)·Y`);
+		// 结合律：φ(Q)(φ(K)ᵀV) = (φ(Q)φ(K)ᵀ)V——两种乘法顺序结果相同（矩阵形式的核心）
+		assert(
+			matNear(tr.Olin, matmul(matmul(tr.phiQ, tr.phiKt), tr.V)),
+			`${phi}：结合律——φ(Q)(φ(K)ᵀ·V) = (φ(Q)·φ(K)ᵀ)V（两种顺序结果相同）`
+		);
+
+		// ── GDN（只带 α 衰减的 φ 核递推链）──
+		assert(tr.gdnAlpha.length === 6, `${phi}：GDN 遗忘门 α 共 6 个`);
+		for (let t = 0; t < 6; t++) {
+			assert(tr.gdnAlpha[t] > 0 && tr.gdnAlpha[t] < 1, `${phi}：α_${t} ∈ (0,1)`);
+			// S̃ = α·S_{t-1}
+			const prev = t === 0 ? [[0, 0], [0, 0]] : tr.gdnStates[t - 1];
+			const expSt = prev.map((row) => row.map((v) => v * tr.gdnAlpha[t]));
+			assert(matNear(tr.gdnDecayed[t], expSt), `${phi}：S̃_${t} = α_t·S_{t-1}`);
+			// W = φ(k_t)·v_tᵀ（= 经典递推的 writes）；S = S̃ + W
+			assert(matNear(tr.gdnWrites[t], tr.writes[t]), `${phi}：W_${t} = φ(k_t)v_tᵀ`);
+			const expS = tr.gdnDecayed[t].map((row, r) => row.map((v, c) => v + tr.gdnWrites[t][r][c]));
+			assert(matNear(tr.gdnStates[t], expS), `${phi}：S_${t} = S̃ + W`);
+			// y = φ(q_t)ᵀ·S_t（1×2）
+			const qvec = tr.phiQ[t];
+			const expY = [[
+				qvec[0] * tr.gdnStates[t][0][0] + qvec[1] * tr.gdnStates[t][1][0],
+				qvec[0] * tr.gdnStates[t][0][1] + qvec[1] * tr.gdnStates[t][1][1]
+			]];
+			assert(matNear(tr.gdnYs[t], expY), `${phi}：y_${t} = φ(q_t)ᵀ·S_${t}`);
+		}
+
+		// ── Linear 侧：写入外积 / 状态链 / 读取 / 朴素基准 ──
+		assert(
+			tr.writes.length === 6 && tr.states.length === 6 && tr.ys.length === 6,
+			`${phi}：Linear 侧各有 6 个快照`
+		);
+		for (let t = 0; t < 6; t++) {
+			const W = tr.writes[t];
+			for (let r = 0; r < 2; r++) {
+				for (let c = 0; c < 2; c++) {
+					const expect = phiApply(phi, K[t][r]) * V[t][c];
+					assert(Math.abs(W[r][c] - expect) < 1e-9, `${phi}：W_${t}[${r}][${c}] = φ(k_t)v_tᵀ`);
+				}
+			}
+			if (t === 0) {
+				assert(matNear(tr.states[0], W), `${phi}：S_0 = W_0（初始状态为 0）`);
+			} else {
+				const sum = tr.states[t - 1].map((row, r) => row.map((v, c) => v + W[r][c]));
+				assert(matNear(tr.states[t], sum), `${phi}：S_${t} = S_${t - 1} + W_${t}`);
+			}
+			const y = tr.ys[t][0];
+			for (let c = 0; c < 2; c++) {
+				let s = 0;
+				for (let r = 0; r < 2; r++) s += phiApply(phi, Q[t][r]) * tr.states[t][r][c];
+				assert(Math.abs(y[c] - s) < 1e-9, `${phi}：y_${t}[${c}] = φ(q_t)ᵀ S_t`);
+			}
+		}
+		assert(
+			tr.maxErr < 1e-9,
+			`${phi}：Linear 递推 = 朴素基准（结合律，maxErr ${tr.maxErr.toExponential(1)}）`
+		);
+
+		// ── 账本 ──
+		for (let t = 0; t < 6; t++) {
+			assert(
+				mhaCacheElems(tr.cfg, t) === 2 * 2 * (t + 1),
+				`${phi}：MHA cache 元素 = 2d·(t+1)（t=${t}）`
+			);
+		}
+		assert(linearStateElems(tr.cfg) === 4, `${phi}：Linear 状态元素恒 d² = 4`);
+
+		// ── 确定性 ──
+		const t2 = computeLinear({ N: 6, d: 2, phi, causal: true, seed: 7 });
+		assert(JSON.stringify(tr.O) === JSON.stringify(t2.O), `${phi}：固定 seed 重复运行一致`);
+	}
+
+	// ── 程序结构：两个程序各自首尾相接 / 游标 / 播放器 ──
+	const base = computeLinear({ N: 6, d: 2, phi: 'identity', causal: true, seed: 7 });
+	for (const [label, prog] of [
+		['MHA', buildMhaProgram(base)],
+		['Linear', buildLinearProgram(base)],
+		['GDN', buildGdnProgram(base)]
+	] as [string, LinearProgram][]) {
+		const ids = prog.phases.map((p) => p.id);
+		assert(new Set(ids).size === ids.length, `${label}：页 id 不重复`);
+		assert(prog.phases.length > 0, `${label}：有 ${prog.phases.length} 页`);
+		assert(prog.phases.every((p) => p.durationMs > 0), `${label}：每页时长都 > 0`);
+		let t = 0;
+		let contiguous = true;
+		for (const p of prog.phases) {
+			if (p.startMs !== t) contiguous = false;
+			t += p.durationMs;
+		}
+		assert(contiguous && t === prog.totalMs, `${label}：页首尾相接，总时长 = 末页结束`);
+		assert(linearCursorAt(prog.phases, 0).phase.id === ids[0], `${label}：t=0 落在第一页`);
+		assert(
+			linearCursorAt(prog.phases, prog.totalMs).phase.id === ids[ids.length - 1],
+			`${label}：t=total 落在最后一页`
+		);
+		assert(
+			prog.phases.every((p) => linearCursorAt(prog.phases, p.startMs).phase.id === p.id),
+			`${label}：每页起点都能精确落回该页`
+		);
+		let cur = linearCursorAt(prog.phases, 0);
+		const player = createLinearPlayer(prog, (c) => (cur = c), () => {});
+		player.nextPhase();
+		assert(cur.phase.id === ids[1], `${label}：nextPhase 前进一页`);
+		player.prevPhase();
+		assert(cur.phase.id === ids[0], `${label}：prevPhase 退回一页`);
+		player.seekRatio(1);
+		assert(cur.phase.id === ids[ids.length - 1], `${label}：seekRatio(1) 到最后一页`);
+		player.seekRatio(0);
+		assert(cur.phase.id === ids[0], `${label}：seekRatio(0) 回第一页（不重置速度）`);
+		player.destroy();
+	}
+	const mhaProg = buildMhaProgram(base);
+	const linProg = buildLinearProgram(base);
+	assert(
+		mhaProg.phases.map((p) => p.id).join(',') === 'dot,scale,softmax,av',
+		'MHA 阶段顺序：dot → scale → softmax → av（S 拆成点积 + 缩放）'
+	);
+	assert(linProg.phases.map((p) => p.id).join(',') === 'phi,kv,qy', 'Linear 阶段顺序：phi → kv → qy（先过核函数 φ，再先乘 KV、再乘 Q）');
+	const gdnProg = buildGdnProgram(base);
+	assert(gdnProg.phases.map((p) => p.id).join(',') === 'update,read', 'GDN 阶段顺序：update → read（逐 token 状态演化）');
+	// 时长叙事是**增长率**不是总量：MHA 中间量 N×N 随行变长（dot 行越来越长）、Linear/GDN
+	// 中间量 d×d 恒定。总量上 Linear < MHA；GDN 动画步骤最多（3 扫框 + 状态链 18 小步），
+	// 总时长反而最长——不参与大小比较。
+	assert(
+		gdnProg.totalMs > linProg.totalMs,
+		`GDN ${gdnProg.totalMs}ms 动画步骤最多（3 扫框 + 状态链 18 小步）> Linear ${linProg.totalMs}ms`
+	);
+	assert(
+		mhaProg.totalMs > linProg.totalMs,
+		`时长不对称叙事成立：MHA ${mhaProg.totalMs}ms > Linear ${linProg.totalMs}ms（行在变长）`
+	);
 }
 
 console.log('\n全部检查通过 ✓\n');
