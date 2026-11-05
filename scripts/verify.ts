@@ -22,6 +22,8 @@ import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin
 import { matRefsOf } from '../src/lib/core/overview';
 import { CONFIG, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
 import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
+import { DIFFUSION_MODELS } from '../src/lib/diffusion';
+import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
 import {
 	animationUnits,
 	progressOf,
@@ -238,6 +240,50 @@ function assertRealShapes(steps: Step[], label: string) {
 		missing.length === 0,
 		`${label}：每个矩阵都标了真实尺寸` + (missing.length ? `（缺：${missing.join(' / ')}）` : '')
 	);
+}
+
+/**
+ * `realShape` 不只是"标着好看"——它必须和算子自洽：
+ *
+ *   - matmul：`a.realShape[1] === b.realShape[0]`，`out = [a.rows, b.cols]`
+ *   - transform：列（特征维）不变；行只在池化 / 上采样时变，变了必须写在 `op` 里
+ *
+ * 这几条一旦漏掉，"演示形状对、真实形状错"这种 bug 会静悄悄地活下来
+ * （比如把 k/v 标成 768 维、把 CLIP 的权重标成 320×320）。
+ */
+function assertRealArithmetic(steps: Step[], label: string) {
+	const bad: string[] = [];
+	for (const s of steps) {
+		for (const t of s.tensors) {
+			const v = t as unknown as {
+				kind: string;
+				a?: MatRef; b?: MatRef; out?: MatRef;
+				input?: MatRef; output?: MatRef;
+			};
+			if (v.kind === 'matmul' && v.a?.realShape && v.b?.realShape && v.out?.realShape) {
+				const [ar, ac] = v.a.realShape;
+				const [br, bc] = v.b.realShape;
+				const [or, oc] = v.out.realShape;
+				if (ac !== br) bad.push(`${s.id}/${v.out.name}：a 的 ${ac} 列对不上 b 的 ${br} 行`);
+				else if (or !== ar || oc !== bc) bad.push(`${s.id}/${v.out.name}：真实输出应为 [${ar} × ${bc}]，标成 [${or} × ${oc}]`);
+			}
+			const cv = t as unknown as { kind: string; parts?: MatRef[]; result?: MatRef };
+			if (cv.kind === 'concat' && cv.result?.realShape) {
+				const [rr, rc] = cv.result.realShape;
+				const rows = cv.parts!.reduce((n, p) => n + p.realShape[0], 0);
+				const cols = cv.parts!.reduce((n, p) => n + p.realShape[1], 0);
+				const ok = (rows === rr && cv.parts!.every((p) => p.realShape[1] === rc)) ||
+					(cols === rc && cv.parts!.every((p) => p.realShape[0] === rr));
+				if (!ok) bad.push(`${s.id}/${cv.result.name}：拼接结果 [${rr} × ${rc}] 与各段真实尺寸不符`);
+			}
+			if (v.kind === 'transform' && v.input?.realShape && v.output?.realShape) {
+				const [, ic] = v.input.realShape;
+				const [, oc] = v.output.realShape;
+				if (ic !== oc) bad.push(`${s.id}/${v.output.name}：transform 的列 ${ic} → ${oc} 变了`);
+			}
+		}
+	}
+	assert(bad.length === 0, `${label}：真实尺寸与算子自洽` + (bad.length ? `（${bad.slice(0, 4).join('；')}）` : ''));
 }
 
 /**
@@ -4829,6 +4875,261 @@ console.log('\n[Linear vs MHA 对比页]');
 		'原图清单：id 不重复（锚点才不会串）'
 
 	);
+}
+
+// ── 扩散模型板块：poster（arch 层）+ 下钻动画 ──────────────────────────────
+//
+// 两张图（SD1.5 / FLUX.1）共用同一个渲染器和同一套断言。手调坐标最容易翻车的
+// 不是数学而是几何：框压住框、连线悬空、中文标题撑出框、下钻指到一个不存在的 part。
+// 这里对每个模型跑一遍，新增模型只要求登记进 `DIFFUSION_MODELS`。
+for (const model of DIFFUSION_MODELS) {
+	const tag = `扩散·${model.id}`;
+	const spec = model.poster;
+	const drills = model.drills;
+
+	assert(spec.width > 0 && spec.height > 0, `${tag}：画布 ${spec.width}×${spec.height}`);
+
+	// 1) id 唯一（主干节点与面板卡片共用一张表：否则 drill 会指错框）
+	const nodes = allNodes(spec);
+	const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+	assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+
+	// 2) 全部在画布内
+	assert(
+		nodes.every((n) => n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height),
+		`${tag}：所有框都在画布内`
+	);
+	assert(
+		spec.panels.every((p) => p.x >= 0 && p.y >= 0 && p.x + p.w <= spec.width && p.y + p.h <= spec.height),
+		`${tag}：所有面板都在画布内`
+	);
+	assert(
+		spec.groups.every((g) => g.x >= 0 && g.y >= 0 && g.x + g.w <= spec.width && g.y + g.h <= spec.height),
+		`${tag}：所有分组框都在画布内`
+	);
+
+	// 3) 两两不重叠（主干之间、面板之间、面板内的卡片之间）
+	const main = spec.nodes;
+	for (let i = 0; i < main.length; i++)
+		for (let j = i + 1; j < main.length; j++)
+			assert(!overlaps(main[i], main[j], 0), `${tag}：主干 ${main[i].id} 与 ${main[j].id} 不重叠`);
+	for (let i = 0; i < spec.panels.length; i++)
+		for (let j = i + 1; j < spec.panels.length; j++)
+			assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+	for (const p of spec.panels) {
+		for (let i = 0; i < p.cards.length; i++)
+			for (let j = i + 1; j < p.cards.length; j++)
+				assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：面板 ${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+		// 卡片不能压到面板标题（顶部 44px 是标题区），也不能捅出面板左右/底边
+		assert(p.cards.every((c) => c.y >= p.y + 44), `${tag}：面板 ${p.id} 的卡片都在标题下方`);
+		assert(p.cards.every((c) => c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16), `${tag}：面板 ${p.id} 的卡片不出左右边界`);
+		assert(p.cards.every((c) => c.y + c.h <= p.y + p.h - 20), `${tag}：面板 ${p.id} 的卡片不出底边`);
+	}
+	// 面板不能压主干（横向分居两侧，靠这条守住）
+	assert(
+		spec.panels.every((p) => main.every((n) => !overlaps(p, n, 0))),
+		`${tag}：没有一个面板压住主干节点`
+	);
+
+	// 4) 分组框确实套住了节点（标 `× T 步` 的框里必须有东西）
+	for (const g of spec.groups) {
+		const inside = main.filter((n) => n.x >= g.x && n.y >= g.y && n.x + n.w <= g.x + g.w && n.y + n.h <= g.y + g.h);
+		assert(inside.length >= 2, `${tag}：分组 ${g.id} 里至少套住 2 个节点（实际 ${inside.length}）`);
+	}
+
+	// 5) 连线端点必须落在某个框的边上（悬空线是最难发现的手调错误）
+	const byId = nodeIndex(spec);
+	const rects = [...spec.nodes, ...spec.panels, ...nodes];
+	const onEdge = (pt: [number, number]) =>
+		rects.some((r) => {
+			const [x, y] = pt;
+			const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+			const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+			const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+			return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+		});
+	for (const e of spec.edges) {
+		const pts = edgePoints(e, byId);
+		assert(pts.length >= 2, `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 至少有 2 个点`);
+		assert(onEdge(pts[0]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的起点接在框边（${pts[0].join(',')}）`);
+		assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的终点接在框边`);
+	}
+	assert(byId.size === nodes.length, `${tag}：nodeIndex 覆盖所有节点`);
+
+	/*
+	 * 5a) 箭头方向必须和几何一致
+	 *
+	 * `up(a, b)` 画的边是「a 的顶边 → b 的底边」，语义就是 a 在下、b 在上。
+	 * 如果两个框的 y 写反了，箭头照样画得出来、只是整条链倒着排（prompt 跑到
+	 * tokenizer 上面），缩略图里很容易被当成"读法不同"放过——这一条把它钉死。
+	 */
+	for (const e of spec.edges) {
+		if (!e.from || !e.to || e.fromSide !== 't' || e.toSide !== 'b') continue;
+		const a = byId.get(e.from);
+		const b = byId.get(e.to);
+		assert(
+			!!a && !!b && a.y > b.y,
+			`${tag}：边 ${e.from} → ${e.to} 的箭头朝上，${e.from} 必须画在 ${e.to} 下方（当前 y = ${a?.y} vs ${b?.y}）`
+		);
+	}
+
+	/*
+	 * 5b) 箭头旁的小字形状标签不能被面板或框盖住
+	 *
+	 * 标签画在 SVG 里、面板是 HTML，两者叠在同一个坐标系上：标签一旦落进面板范围
+	 * 就会被直接盖掉（只看见半截 `[16×`），这种错在缩略图里几乎看不出来。
+	 */
+	const dimHits: string[] = [];
+	for (const e of spec.edges) {
+		if (!e.dim) continue;
+		const a = dimAnchor(edgePoints(e, byId));
+		const w = textWidth(e.dim, 9.5);
+		const x = e.dimSide === 'l' ? a.p[0] - 8 - w : a.p[0] + 8;
+		// 与 Poster.svelte 里 <text> 的落笔口径对齐：竖边 y = p+4 是基线，字高按 9.5px 估
+		const box = a.horizontal ? { x, y: a.p[1] - 13, w, h: 10 } : { x, y: a.p[1] - 3, w, h: 10 };
+		if ([...spec.panels, ...spec.nodes, ...nodes].some((r) => overlaps(box, r, 0))) dimHits.push(e.dim);
+	}
+	assert(dimHits.length === 0, `${tag}：形状标签不被面板/框盖住${dimHits.length ? '（' + dimHits.join(', ') + '）' : ''}`);
+
+	// 6) 标题放得下（中文按 1em 估宽；撑出框是最常见的手调失误）
+	const tooWide = [
+		...spec.nodes.map((n) => ({ id: n.id, w: n.w, fs: n.fontSize ?? 15.5, t: n.title })),
+		...spec.panels.flatMap((p) => p.cards.map((c) => ({ id: c.id, w: c.w, fs: c.fontSize ?? 13, t: c.title })))
+	].filter((x) => textWidth(x.t, x.fs) > x.w - 16);
+	assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.map((x) => x.id).join(', ') + '）' : ''}`);
+
+	// 7) 下钻指向存在的内容；标了 soon 的不许有 drill
+	const drillBoxes = [...spec.nodes, ...spec.panels];
+	assert(drillBoxes.some((d) => d.drill), `${tag}：至少有一个可点开的下钻`);
+	for (const d of drillBoxes) {
+		if (d.drill) assert(!!drills[d.drill], `${tag}：${d.id} 的 drill「${d.drill}」在登记表里`);
+		if (d.soon) assert(!d.drill, `${tag}：${d.id} 标了 soon，不该有 drill`);
+	}
+	assert(Object.keys(drills).length >= 2, `${tag}：至少登记了 2 段下钻`);
+
+	// 8) 主干语义连通：从 prompt 顺着箭头能走到输出图像（只认 from/to，引出线不算）
+	const adj = new Map<string, string[]>();
+	for (const e of spec.edges) {
+		if (!e.from || !e.to) continue;
+		adj.set(e.from, [...(adj.get(e.from) ?? []), e.to]);
+	}
+	const seen = new Set<string>(['prompt']);
+	const q = ['prompt'];
+	while (q.length) {
+		const cur = q.shift()!;
+		for (const nxt of adj.get(cur) ?? []) {
+			if (!seen.has(nxt)) {
+				seen.add(nxt);
+				q.push(nxt);
+			}
+		}
+	}
+	assert(seen.has('img'), `${tag}：从 prompt 顺着箭头能走到输出图像`);
+	assert(seen.has('vae'), `${tag}：VAE 在同一条通路上`);
+	assert(seen.has('xt') && seen.has('x0'), `${tag}：x_t / x₀ 都在通路上（去噪循环是闭合的）`);
+
+	// 9) 每段下钻自身的正确性，复用主线那套断言
+	for (const [part, content] of Object.entries(drills)) {
+		assert(content.steps.length >= 3, `${tag}·${part}：步骤 ≥ 3（实际 ${content.steps.length}）`);
+		assert(content.steps.every((s) => s.tensors.length > 0), `${tag}·${part}：每步都至少画一个视图`);
+		assertCellSizes(content.steps, `${tag}·${part}`);
+		assertMatmulShapes(content.steps, `${tag}·${part}`);
+		assertRefShapes(content.steps, `${tag}·${part}`);
+		assertFormulas(content.steps, `${tag}·${part}`);
+		assertRealShapes(content.steps, `${tag}·${part}`);
+		assertRealArithmetic(content.steps, `${tag}·${part}`);
+		assertNoDuplicateMatrices(content.steps, `${tag}·${part}`);
+		const items = buildOverviewItems(content.steps);
+		assert(items.length > 0, `${tag}·${part}：总览非空`);
+		assert(
+			content.steps.every((s) => s.tensors.every((t) => 'matrix' !== t.kind || !!(t as { overview?: string }).overview)),
+			`${tag}·${part}：matrix 视图都写了 overview 名`
+		);
+		// 步骤短名必须齐全：播放条与 chip 会直接取，缺一个就显示成长句子
+		assert(
+			content.steps.every((s) => !!content.shorts[s.id]),
+			`${tag}·${part}：每一步都有短名（缺：${content.steps.filter((s) => !content.shorts[s.id]).map((s) => s.id).join(', ')}）`
+		);
+	}
+
+	/*
+	 * 10) 图 ↔ 动画的联动：面板里的卡片用 `picks` 指回 `Step.id`
+	 *
+	 * 这条链是双向的（点卡片跳步 / 播到某步卡片亮），断一头就只剩装饰，
+	 * 所以两头都要断言：picks 必须落在真实步骤上，且步骤必须真能点亮某个框。
+	 */
+	const stepOwner = new Map<string, string>();
+	for (const [part, content] of Object.entries(drills)) {
+		for (const s of content.steps) stepOwner.set(s.id, part);
+	}
+	const pickCards = allNodes(spec).filter((n) => n.picks?.length);
+	assert(pickCards.length >= 10, `${tag}：至少 10 个框挂到动画步骤上（实际 ${pickCards.length}）`);
+	for (const c of pickCards) {
+		for (const id of c.picks!) {
+			assert(stepOwner.has(id), `${tag}：${c.id} 的 picks「${id}」是某段下钻里的真实步骤`);
+		}
+		assert(stepOwner.has(c.picks![0]), `${tag}：${c.id} 的点击目标「${c.picks![0]}」存在`);
+	}
+
+	/*
+	 * 没被任何框拦下的步骤 = 播到它时图上不亮，联动就断了。
+	 * 允许的例外写在白名单里（按模型分开），新增步骤时必须显式表态。
+	 */
+	const NO_CARD_OK: Record<string, Record<string, string[]>> = {
+		sd15: { unet: [], sampler: [], text: [], vae: [] },
+		flux: { 'flux-double': [], 'flux-single': [], flow: [], vae: [], text: [] }
+	};
+	for (const [part, content] of Object.entries(drills)) {
+		const uncovered = content.steps.filter((s) => !pickCards.some((c) => c.picks!.includes(s.id))).map((s) => s.id);
+		const extra = uncovered.filter((id) => !(NO_CARD_OK[model.id]?.[part] ?? []).includes(id));
+		assert(
+			extra.length === 0,
+			`${tag}·${part}：每一步都有卡片能点亮它${extra.length ? '（缺：' + extra.join(', ') + '）' : ''}`
+		);
+	}
+}
+
+// ── 扩散：与模型实现绑定的语义断言（换模型 / 改步骤时这些必须仍然成立）──
+{
+	const byId = (id: string) => {
+		const m = DIFFUSION_MODELS.find((x) => x.id === id);
+		assert(!!m, `扩散：登记了 ${id}`);
+		return m!;
+	};
+
+	// SD1.5：UNet block 必须含交叉注意力的 AV（不只是 QKᵀ），时间条件确实进了特征图
+	const sd = byId('sd15');
+	const unetSteps = sd.drills.unet.steps;
+	assert(unetSteps.some((s) => s.id === 'unet-cross-av'), '扩散·sd15：含交叉注意力的 AV，而不只是 Q·Kᵀ');
+	assert(unetSteps.some((s) => s.id === 'unet-temb-add'), '扩散·sd15：时间条件确实被加进了特征图');
+	const sampSteps = sd.drills.sampler.steps;
+	assert(sampSteps.some((s) => s.id === 'samp-cfg'), '扩散·sd15：CFG 加权组合是一步');
+	assert(sampSteps.some((s) => s.id === 'samp-prev'), '扩散·sd15：最后一步是回跳 t→t−1');
+
+	// FLUX：双流的"合流"必须真的发生（拼序列 + 拆回去），单流必须一开始就并成一条
+	const fx = byId('flux');
+	const dbl = fx.drills['flux-double'].steps;
+	assert(dbl.some((s) => s.id === 'dbl-cat'), '扩散·flux：双流把两条流的 q 拼成一条序列');
+	assert(dbl.some((s) => s.id === 'dbl-split'), '扩散·flux：注意力之后又拆回两条流');
+	assert(dbl.some((s) => s.id === 'dbl-mlp'), '扩散·flux：两条流各有自己的 MLP');
+	const sgl = fx.drills['flux-single'].steps;
+	assert(sgl.some((s) => s.id === 'sgl-cat'), '扩散·flux：单流一开始就把文本与图像并成一条');
+	const flow = fx.drills.flow.steps;
+	assert(flow.some((s) => s.id === 'flow-euler'), '扩散·flux：采样是沿速度走一步（Euler）');
+	assert(flow.some((s) => s.id === 'flow-shift'), '扩散·flux：shift 调度的 t′ 映射是一步');
+	assert(!flow.some((s) => s.id.includes('cfg')), '扩散·flux：没有 CFG（dev/schnell 都不做 CFG）');
+
+	/*
+	 * 下钻 id 只在**各自的模型命名空间**里要唯一。
+	 *
+	 * `?part=` 是跟着 `?model=` 一起解析的（页面切模型时会清空 part），
+	 * 所以 SD 的 `text` 与 FLUX 的 `text` 撞名没有关系——两段下钻讲的本来就是
+	 * 同类组件，id 一致反而读起来更顺。
+	 */
+	for (const m of DIFFUSION_MODELS) {
+		const keys = Object.keys(m.drills);
+		assert(new Set(keys).size === keys.length, `扩散·${m.id}：同模型内下钻 id 互不重复`);
+	}
 }
 
 console.log('\n全部检查通过 ✓\n');

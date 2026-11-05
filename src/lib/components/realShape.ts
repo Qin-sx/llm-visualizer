@@ -27,8 +27,12 @@ export function realLabel(ref: MatRef): string | null {
 	const rs = ref.realShape;
 	if (!rs || rs.length < 2) return null;
 	const parts: string[] = [];
+	// 两个方向都可能是"画得比真实多"：教学缩放有时会把一列通道摊成两列（如 4 通道潜变量画成 8 列），
+	// 那种情况必须写"放大"，否则读者只看到"没标缩小"，会以为演示和真实一样宽。
 	if (rs[0] / ref.shape[0] >= 1.5) parts.push(`行缩小 ${ratio(rs[0] / ref.shape[0])}×`);
+	else if (ref.shape[0] / rs[0] >= 1.5) parts.push(`行放大 ${ratio(ref.shape[0] / rs[0])}×`);
 	if (rs[1] / ref.shape[1] >= 1.5) parts.push(`列缩小 ${ratio(rs[1] / ref.shape[1])}×`);
+	else if (ref.shape[1] / rs[1] >= 1.5) parts.push(`列放大 ${ratio(ref.shape[1] / rs[1])}×`);
 	const seg = ref.realParts?.length
 		? `（${ref.realParts.map((p) => `${p.label} ${p.cols} 列`).join(' + ')}）`
 		: '';
