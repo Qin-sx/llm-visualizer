@@ -48,7 +48,10 @@ export const embeddingLookup: StageSpec<EmbeddingData> = {
 							name: 'W_E',
 							shape: [V, D],
 							data: table,
-							realShape: [REAL_R1.vocab_size, REAL_R1.d_model]
+							realShape: [REAL_R1.vocab_size, REAL_R1.d_model],
+							// 左侧标出每行的行号 = token id（和 engram 查表页一致）：正在取的那一行会高亮
+							rowLabels: Array.from({ length: V }, (_, i) => `#${i}`),
+							label: '左侧 #id = 行号（就是 token id）'
 						},
 						keys: tokenIds,
 						rows,

@@ -254,9 +254,14 @@
 	 */
 	let rowCell: (number | undefined)[] = $state([]);
 
-	/** 这一行要不要"放大到占满可用宽度"（行里任一视图标了 `fillWidth`） */
-	function rowFills(r: (typeof layout)[number]): boolean {
-		return r.cols.some((c) => c.items.some((t) => t.fillWidth));
+	/**
+	 * 这一行要不要"放大到占满可用宽度"（行里任一视图标了 `fillWidth`）。
+	 *
+	 * `r` 可能是 `undefined`：换步骤时 DOM 的旧行还在、`layout` 已经是新步骤的，
+	 * 两者的行数不必相等，测量就摸空了。
+	 */
+	function rowFills(r: (typeof layout)[number] | undefined): boolean {
+		return r?.cols.some((c) => c.items.some((t) => t.fillWidth)) ?? false;
 	}
 
 	/** 量一个元素的**内容宽度**：临时把宽度设成 `max-content`，量完立刻改回（同一 tick 内，不会闪）。 */

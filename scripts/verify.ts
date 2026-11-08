@@ -20,10 +20,11 @@ import {
 } from '../src/lib/kernels/program';
 import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin } from '../src/lib/core/registry';
 import { matRefsOf } from '../src/lib/core/overview';
-import { CONFIG, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
+import { CONFIG, MODELS, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
 import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
 import { DIFFUSION_MODELS } from '../src/lib/diffusion';
 import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
+import { buildLlmPoster } from '../src/lib/arch/posters/llm';
 import {
 	animationUnits,
 	progressOf,
@@ -3306,11 +3307,11 @@ console.log('\n[DeepSeek V4.1 Engram：查表记忆]');
 	);
 	assert(
 		!v41(1, ['engram']).steps.some((s) => s.id.startsWith('engram-')),
-		"关掉 engram 阶段后步骤消失（off: ['engram']）——默认关的语义"
+		"关掉 engram 阶段后步骤消失（off: ['engram']）——开关不是隐藏，是真的不进流程"
 	);
 	assert(
-		LLM_STAGE_TOGGLES.find((t) => t.id === 'engram')?.defaultOn === false,
-		'Engram 阶段开关默认关（先看完注意力主线再手动开）'
+		LLM_STAGE_TOGGLES.find((t) => t.id === 'engram')?.defaultOn === true,
+		'Engram 阶段开关默认开（和其余阶段一样，进来就是完整的一层）'
 	);
 	assert(!!lt.engram, 'forward 的层 1 trace 带 engram（数值真的算进 attention 的输入流了）');
 
@@ -4065,8 +4066,11 @@ console.log('\n[阶段开关]');
 		`阶段顺序与流程一致：${toggles.map((t) => t.title).join(' → ')}`
 	);
 	assert(
-		toggles.filter((t) => t.defaultOn).map((t) => t.id).join(',') === 'attention,ffn-moe',
-		`默认开的是 Attention / FFN-MoE（Embedding / Residual / Engram / LM Head 默认关）：${toggles
+		toggles
+			.filter((t) => t.defaultOn)
+			.map((t) => t.id)
+			.join(',') === 'embedding-lookup,attention,ffn-moe,residual,engram,lm-head',
+		`六个阶段全部默认开（右上角已有整层流程图，进来就该看到完整的一层）：${toggles
 			.filter((t) => t.defaultOn)
 			.map((t) => t.title)
 			.join(' / ')}`
@@ -4125,7 +4129,7 @@ console.log('\n[阶段开关]');
 		p.destroy();
 	}
 
-	// 只留默认开的那两个：流程应当就是"Attention + FFN/MoE"
+	// 默认（六个全开）应当与"什么都不关"完全一致——页面初始状态就是全量一层
 	const defaults = buildLlmFlow({
 		attnId: 'mla',
 		ffnId: 'auto',
@@ -4133,8 +4137,9 @@ console.log('\n[阶段开关]');
 		off: toggles.filter((t) => !t.defaultOn).map((t) => t.id)
 	});
 	assert(
-		defaults.stages.map((s) => s.id).join(',') === 'attention,ffn-moe',
-		`按默认开关跑出来就是两段：${defaults.stages.map((s) => s.title).join(' → ')}（${defaults.steps.length} 步）`
+		defaults.stages.map((s) => s.id).join(',') === allOn.stages.map((s) => s.id).join(',') &&
+			defaults.steps.length === total,
+		`按默认开关跑出来 = 完整的一层：${defaults.stages.map((s) => s.title).join(' → ')}（${defaults.steps.length} 步）`
 	);
 
 	// 五个全关：不报错，流程为空（UI 会提示"至少打开一个"）
@@ -5129,6 +5134,210 @@ for (const model of DIFFUSION_MODELS) {
 	for (const m of DIFFUSION_MODELS) {
 		const keys = Object.keys(m.drills);
 		assert(new Set(keys).size === keys.length, `扩散·${m.id}：同模型内下钻 id 互不重复`);
+	}
+}
+
+// ── 模型机制页：架构海报（`arch/posters/llm.ts`）────────────────────────────
+//
+// 这张图是**按流程状态现场拼出来的**：层数、插件、开关都在变，所以不能像扩散图那样
+// 手调一次就完事——手调的坐标必须对每个 (模型 × 层) 组合都成立。
+// 这里把"全开"的流程逐层拼一遍图，只验几何与接线（数学部分前面已经验过）。
+{
+	const posterTags = new Set<string>();
+	for (const model of MODELS) {
+		for (let layer = 0; layer < model.cfg.num_layers; layer++) {
+			const flow = buildLlmFlow({
+				modelId: model.id,
+				attnId: model.attnChoices?.[0] ?? '',
+				attnImplId: '',
+				ffnId: 'auto',
+				layer,
+				off: []
+			});
+			const seg = [...(model.layerSegments ?? [])].reverse().find((s) => s.from <= layer);
+			const spec = buildLlmPoster({
+				modelName: model.name,
+				layer,
+				layerCount: model.cfg.num_layers,
+				layerLabel: model.layerLabels[layer] ?? '',
+				layerSegment: seg?.label,
+				attnName: flow.attn.name,
+				attnId: flow.attn.semantics.id,
+				ffnName: flow.ffnSpec.name,
+				ffnId: flow.ffnSpec.id,
+				residual: model.residual,
+				cfg: model.cfg,
+				real: model.real,
+				steps: flow.steps.map((s) => s.id),
+				on: new Set(flow.stages.map((s) => s.id))
+			});
+			const tag = `海报·${model.id}·L${layer + 1}`;
+			posterTags.add(`${model.id}/${flow.attn.semantics.id}`);
+			const nodes = allNodes(spec);
+
+			// 1) id 唯一 + 全部在画布内（坐标是手调的，最容易飘出画布）
+			const dup = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+			assert(dup.length === 0, `${tag}：节点 id 唯一（重复：${dup.join(', ')}）`);
+			for (const n of nodes)
+				assert(
+					n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height,
+					`${tag}：框 ${n.id} 在画布内（${n.x},${n.y} ${n.w}×${n.h} / ${spec.width}×${spec.height}）`
+				);
+
+			// 2) 两两不重叠：主干之间、面板之间、面板内卡片之间、面板与主干之间
+			for (let i = 0; i < spec.nodes.length; i++)
+				for (let j = i + 1; j < spec.nodes.length; j++)
+					assert(!overlaps(spec.nodes[i], spec.nodes[j], 0), `${tag}：主干 ${spec.nodes[i].id} 与 ${spec.nodes[j].id} 不重叠`);
+			for (let i = 0; i < spec.panels.length; i++)
+				for (let j = i + 1; j < spec.panels.length; j++)
+					assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+			for (const p of spec.panels) {
+				for (let i = 0; i < p.cards.length; i++)
+					for (let j = i + 1; j < p.cards.length; j++)
+						assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+				for (const c of p.cards) {
+					assert(c.y >= p.y + 44, `${tag}：${p.id}/${c.id} 不压面板标题`);
+					assert(c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16, `${tag}：${p.id}/${c.id} 不出面板左右边`);
+					assert(c.y + c.h <= p.y + p.h - 20, `${tag}：${p.id}/${c.id} 不出面板底边`);
+				}
+			}
+			for (const p of spec.panels)
+				for (const n of spec.nodes) assert(!overlaps(p, n, 0), `${tag}：面板 ${p.id} 不压主干 ${n.id}`);
+
+			// 3) 虚线组框确实套住了这一层（至少 2 个框，否则框是白画的）
+			for (const g of spec.groups) {
+				const inside = spec.nodes.filter(
+					(n) => n.x >= g.x && n.y >= g.y && n.x + n.w <= g.x + g.w && n.y + n.h <= g.y + g.h
+				);
+				assert(inside.length >= 2, `${tag}：分组 ${g.id} 至少套住 2 个框（实际 ${inside.length}）`);
+			}
+
+			/*
+			 * 4) 连线端点落在框边、中间折点不穿框。
+			 *
+			 * 端点可以落在面板底板上（引出线），但**折点**只能落在主干框上：
+			 * 面板卡片本来就嵌在底板里，折点落进底板是正常的。
+			 */
+			const rects = [...spec.nodes, ...nodes];
+			const onEdge = (pt: [number, number]) => {
+				const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+				// 卡片也要算：面板里的连线是从卡片边缘出发的，不在底板的边框上
+				return [...spec.nodes, ...spec.panels, ...spec.panels.flatMap((p) => p.cards)].some((r) => {
+					const [x, y] = pt;
+					const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+					const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+					return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+				});
+			};
+			const byId = nodeIndex(spec);
+			for (const e of spec.edges) {
+				const pts = edgePoints(e, byId);
+				const name = `${e.from ?? ''}→${e.to ?? ''}`;
+				assert(pts.length >= 2, `${tag}：连线 ${name} 至少 2 个点`);
+				assert(onEdge(pts[0]), `${tag}：连线 ${name} 起点接在框边（${pts[0].join(',')}）`);
+				assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${name} 终点接在框边（${pts[pts.length - 1].join(',')}）`);
+				for (const pt of pts.slice(1, -1)) {
+					const hit = rects.find(
+						(r) => pt[0] > r.x + 1 && pt[0] < r.x + r.w - 1 && pt[1] > r.y + 1 && pt[1] < r.y + r.h - 1
+					);
+					assert(!hit, `${tag}：连线 ${name} 的折点 ${pt.join(',')} 不落在 ${hit?.id} 里`);
+				}
+			}
+
+			/*
+			 * 5) 图 ↔ 动画的联动：`picks` 必须是这一层真实存在的步骤，
+			 * 而且每一步都得有框能点亮它——漏一步，播到那里图上就是不动的。
+			 */
+			const ids = new Set(flow.steps.map((s) => s.id));
+			for (const n of nodes) for (const p of n.picks ?? []) assert(ids.has(p), `${tag}：框 ${n.id} 的 picks「${p}」是真实步骤`);
+			const covered = new Set(nodes.flatMap((n) => n.picks ?? []));
+			const missing = flow.steps.filter((s) => !covered.has(s.id)).map((s) => s.id);
+			assert(missing.length === 0, `${tag}：每一步都有框能点亮（缺：${missing.join(', ')}）`);
+
+			/*
+			 * 5b) FFN / MoE 面板里的每个小框也必须能点。
+			 *
+			 * 只挑 FFN 面板：它的两种路由（学出来的 router / hash 查表）共用一个插件 id
+			 * `deepseek-moe`，面板一旦按 id 而不是按步骤分叉，就会画出这一层根本不存在的
+			 * 「打分」「top-k」两张卡，再被 keep() 过滤成灰框——图上看着像"忘了加动画"，
+			 * 其实是画错了行。上面的覆盖检查发现不了它（步骤仍由别的框点亮）。
+			 */
+			const ffnPanel = spec.panels.find((p) => p.id === 'p-ffn');
+			for (const c of ffnPanel?.cards ?? [])
+				assert(!!c.picks?.length, `${tag}：FFN 面板的框 ${c.id} 可点（picks 为空）`);
+		}
+	}
+	// 注意力族全覆盖：新增一种注意力就必须补它的面板，否则页面上会画成 MHA
+	assert(posterTags.size >= 8, `海报覆盖了所有注意力族（实际 ${posterTags.size} 族：${[...posterTags].join(' ')}）`);
+
+	/*
+	 * 「残差」开关必须真的管住 mHC：关掉时面板与主干上的两个 ⊕ 一起消失，
+	 * 打开时它们回来且每张卡都能点（其余阶段的开关也是这个语义）。
+	 */
+	for (const model of MODELS.filter((m) => m.residual === 'mhc')) {
+		const layer = 0;
+		const full = buildLlmFlow({ modelId: model.id, attnId: model.attnChoices?.[0] ?? '', attnImplId: '', ffnId: 'auto', layer, off: [] });
+		const offFlow = buildLlmFlow({
+			modelId: model.id,
+			attnId: model.attnChoices?.[0] ?? '',
+			attnImplId: '',
+			ffnId: 'auto',
+			layer,
+			off: ['residual']
+		});
+		assert(
+			!offFlow.steps.some((s) => s.id.startsWith('mhc-')),
+			`海报·${model.id}：关掉残差后流程里确实没有 mHC 步骤`
+		);
+		const mkPoster = (f: LlmFlowResult) =>
+			buildLlmPoster({
+				modelName: model.name,
+				layer,
+				layerCount: model.cfg.num_layers,
+				layerLabel: model.layerLabels[layer] ?? '',
+				layerSegment: undefined,
+				attnName: f.attn.name,
+				attnId: f.attn.semantics.id,
+				ffnName: f.ffnSpec.name,
+				ffnId: f.ffnSpec.id,
+				residual: model.residual,
+				cfg: model.cfg,
+				real: model.real,
+				steps: f.steps.map((s) => s.id),
+				on: new Set(f.stages.map((s) => s.id))
+			});
+		const spec = mkPoster(offFlow);
+		const onSpec = mkPoster(full);
+		const allIds = new Set(full.steps.map((s) => s.id));
+		// 关掉「残差」= 整块 mHC 连主干上的 ⊕ 一起收起（和注意力 / FFN 一致，不留点不动的框）
+		assert(
+			!spec.panels.some((p) => p.id === 'p-mhc' || p.id === 'p-res'),
+			`海报·${model.id}：残差阶段关掉时 mHC / 残差面板一并不画`
+		);
+		const offNodes = allNodes(spec);
+		for (const id of ['add1', 'add2']) {
+			assert(
+				!offNodes.some((x) => x.id === id),
+				`海报·${model.id}：残差阶段关掉时主干 ${id}（⊕ 写回）也不画`
+			);
+		}
+		assert(
+			offNodes.every((n) => !n.picks || n.picks.every((id) => offFlow.steps.some((s) => s.id === id))),
+			`海报·${model.id}：关掉残差后，剩下的框都不指向不存在的步骤`
+		);
+		// 阶段打开时这两块必须回来，且卡片全部可点
+		const onNodes = allNodes(onSpec);
+		const mhc = onSpec.panels.find((p) => p.id === 'p-mhc' || p.id === 'p-res');
+		assert(!!mhc, `海报·${model.id}：残差阶段打开时 mHC / 残差面板在`);
+		for (const c of mhc?.cards ?? []) {
+			assert(!!c.picks?.length, `海报·${model.id}：面板卡片 ${c.id} 可点`);
+			for (const id of c.picks ?? [])
+				assert(allIds.has(id), `海报·${model.id}：卡片 ${c.id} 的 picks「${id}」在流程里`);
+		}
+		for (const id of ['add1', 'add2']) {
+			const n = onNodes.find((x) => x.id === id);
+			assert(!!n?.picks?.length, `海报·${model.id}：主干 ${id}（⊕ 写回）可点`);
+		}
 	}
 }
 

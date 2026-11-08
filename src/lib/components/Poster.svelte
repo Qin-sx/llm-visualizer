@@ -24,7 +24,10 @@
 		onpick,
 		cap = $bindable('m'),
 		capPx = null,
-		onheight
+		onheight,
+		caption,
+		pinned = null,
+		onexit = null
 	}: {
 		spec: PosterSpec;
 		/** 取景框档位（`s` | `m` | `l`）。页面用它反推动画区还剩多少高度 */
@@ -42,7 +45,20 @@
 		lit?: string[];
 		/** 点了某个可点的框：`drill` 或该框 `picks` 的第一个步骤 id */
 		onpick?: (key: string) => void;
+		/** 图下方的操作说明：各页的交互不同（下钻 / 只跳步），文案由页面给 */
+		caption?: string;
+		/**
+		 * 是否吸顶成取景框。不传 = 跟着 `active` 走（扩散页：展开下钻才吸顶）。
+		 * 模型页没有下钻层级，它自己决定"什么时候进取景框"，所以单开一个开关：
+		 * `active` 只负责"看哪一块"，`pinned` 负责"要不要吸顶封顶"。
+		 */
+		pinned?: boolean | null;
+		/** 给了就在说明行右侧多一个"退出取景框"，收起时回到整张图 */
+		onexit?: (() => void) | null;
 	} = $props();
+
+	/** 吸顶 + 封顶的总开关 */
+	const showCap = $derived(pinned ?? !!active);
 
 	/**
 	 * 索引与连线几何：写成 `$derived` 而不是 `const`。
@@ -140,7 +156,8 @@
 			});
 			return () => cancelAnimationFrame(rid);
 		}
-		const panel = spec.panels.find((p) => p.drill === active);
+		const panel =
+			spec.panels.find((p) => p.drill === active) ?? spec.panels.find((p) => p.id === active);
 		const top = panel ? Math.max(0, panel.y * scale - 16) : 0;
 		const id = requestAnimationFrame(() => {
 			el.scrollTop = top;
@@ -154,12 +171,12 @@
 	}
 </script>
 
-<div class="wrap" class:pinned={!!active} bind:this={wrapEl}>
+<div class="wrap" class:pinned={showCap} bind:this={wrapEl}>
 	<div
 		class="poster"
-		class:capped={!!active}
+		class:capped={showCap}
 		bind:this={host}
-		style={`height:${spec.height * scale}px;${active && capPx ? `max-height:${capPx}px` : ''}`}
+		style={`height:${spec.height * scale}px;${showCap && capPx ? `max-height:${capPx}px` : ''}`}
 	>
 		<!--
 			`framed` = 缩放后的**实际占位**：canvas 的布局宽高永远是设计稿尺寸（1700×1520），
@@ -180,7 +197,7 @@
 			{#each spec.panels as p (p.id)}
 				<div
 					class="panel"
-					class:on={active === p.drill && !!p.drill}
+					class:on={(active === p.drill && !!p.drill) || active === p.id}
 					class:live={p.cards.some((c) => litSet.has(c.id))}
 					style={`left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px;border-color:${panelStroke(p.tone)}`}
 				>
@@ -263,39 +280,54 @@
 			<!-- ④ 主干节点 -->
 			{#each spec.nodes as n (n.id)}
 				{@const t = TONES[n.tone ?? 'white']}
-				<button
-					class="node"
-					class:clickable={clickable(n)}
-					class:on={!!n.drill && active === n.drill}
-					class:lit={litSet.has(n.id)}
-					disabled={!clickable(n)}
-					style={`left:${n.x}px;top:${n.y}px;width:${n.w}px;height:${n.h}px;background:${t.fill};border-color:${t.stroke};color:${t.fg};font-size:${n.fontSize ?? 15.5}px`}
-					onclick={() => pick(n)}
-				>
-					<span class="n-title">{n.title}</span>
-					{#if n.sub}<span class="n-sub">{n.sub}</span>{/if}
-					{#if n.drill || n.soon}
-						<span class="badge" class:soon={n.soon && !n.drill}>▶</span>
-					{/if}
-				</button>
+				{@const boxStyle = `left:${n.x}px;top:${n.y}px;width:${n.w}px;height:${n.h}px;background:${t.fill};border-color:${t.stroke};color:${t.fg};font-size:${n.fontSize ?? 15.5}px`}
+				{#if clickable(n)}
+					<button
+						class="node"
+						class:clickable
+						class:on={!!n.drill && active === n.drill}
+						class:lit={litSet.has(n.id)}
+						style={boxStyle}
+						onclick={() => pick(n)}
+					>
+						<span class="n-title">{n.title}</span>
+						{#if n.sub}<span class="n-sub">{n.sub}</span>{/if}
+						{#if n.drill || n.soon || n.picks?.length}
+							<span class="badge" class:soon={n.soon && !n.drill}>▶</span>
+						{/if}
+					</button>
+				{:else}
+					<!-- 没有对应步骤的框只是图示：不画成按钮，也就不会出现"点不动的灰框" -->
+					<div class="node static" style={boxStyle}>
+						<span class="n-title">{n.title}</span>
+						{#if n.sub}<span class="n-sub">{n.sub}</span>{/if}
+					</div>
+				{/if}
 			{/each}
 
 			<!-- ⑤ 面板里的卡片 -->
 			{#each spec.panels as p (p.id)}
 				{#each p.cards as c (c.id)}
 					{@const t = TONES[c.tone ?? 'white']}
-					<button
-						class="node card"
-						class:clickable={clickable(c)}
-						class:on={!!c.drill && active === c.drill}
-						class:lit={litSet.has(c.id)}
-						disabled={!clickable(c)}
-						style={`left:${c.x}px;top:${c.y}px;width:${c.w}px;height:${c.h}px;background:${t.fill};border-color:${t.stroke};color:${t.fg};font-size:${c.fontSize ?? 10.5}px`}
-						onclick={() => pick(c)}
-					>
-						<span class="c-title">{c.title}</span>
-						{#if c.sub}<span class="c-sub">{c.sub}</span>{/if}
-					</button>
+					{@const boxStyle = `left:${c.x}px;top:${c.y}px;width:${c.w}px;height:${c.h}px;background:${t.fill};border-color:${t.stroke};color:${t.fg};font-size:${c.fontSize ?? 10.5}px`}
+					{#if clickable(c)}
+						<button
+							class="node card"
+							class:clickable
+							class:on={!!c.drill && active === c.drill}
+							class:lit={litSet.has(c.id)}
+							style={boxStyle}
+							onclick={() => pick(c)}
+						>
+							<span class="c-title">{c.title}</span>
+							{#if c.sub}<span class="c-sub">{c.sub}</span>{/if}
+						</button>
+					{:else}
+						<div class="node card static" style={boxStyle}>
+							<span class="c-title">{c.title}</span>
+							{#if c.sub}<span class="c-sub">{c.sub}</span>{/if}
+						</div>
+					{/if}
 				{/each}
 
 				<!-- ⑥ 面板说明 -->
@@ -313,7 +345,10 @@
 
 			<!-- ⑦ 图例 -->
 			{#if spec.legend?.length}
-				<div class="legend" style={`left:${spec.width - 610}px;top:${spec.height - 270}px`}>
+				<div
+					class="legend"
+					style={`left:${spec.legendAt?.x ?? spec.width - 610}px;top:${spec.legendAt?.y ?? spec.height - 270}px`}
+				>
 					{#each spec.legend as l (l.label)}
 						<span class="lg">
 							<i style={`background:${TONES[l.tone].fill};border-color:${TONES[l.tone].stroke}`}
@@ -328,10 +363,14 @@
 
 	<div class="cap-row">
 		<p class="cap">
-			<span class="cap-dot">▶</span> = 点开看该部分的动画；面板里的小框可点，点了跳到它代表的那一步（播放时会自己亮起来）。
-			虚线框 = 同一个结构重复多次，虚线引线 = 放大到右侧看细节。
+			{#if caption}
+				{caption}
+			{:else}
+				<span class="cap-dot">▶</span> = 点开看该部分的动画；面板里的小框可点，点了跳到它代表的那一步（播放时会自己亮起来）。
+				虚线框 = 同一个结构重复多次，虚线引线 = 放大到右侧看细节。
+			{/if}
 		</p>
-		{#if active}
+		{#if showCap}
 			<div class="zoom">
 				<span>取景框</span>
 				{#each CAPS as c (c.k)}
@@ -341,6 +380,9 @@
 						onclick={() => (cap = c.k)}>{c.label}</button
 					>
 				{/each}
+				{#if onexit}
+					<button class="exit" title="收起取景框，回到整张图" onclick={onexit}>退出 ✕</button>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -375,6 +417,8 @@
 	.framed {
 		position: relative;
 		overflow: hidden;
+		/* 画布比容器窄时居中（LLM 图的宽度跟着内容走，不一定是满宽） */
+		margin: 0 auto;
 	}
 	.canvas {
 		position: relative;
@@ -496,6 +540,11 @@
 	.node.clickable {
 		cursor: pointer;
 	}
+	/* 纯图示的框（本层不做这件事 / 没有单独一步）：虚线边、淡一点，一眼看出不是按钮 */
+	.node.static {
+		border-style: dashed;
+		opacity: 0.78;
+	}
 	.node.clickable:hover {
 		filter: brightness(0.97);
 	}
@@ -542,6 +591,7 @@
 	}
 	.c-sub {
 		font-size: 9.5px;
+		white-space: nowrap;
 		color: #475569;
 		line-height: 1.2;
 	}
@@ -635,6 +685,16 @@
 		background: #4f46e5;
 		border-color: #4f46e5;
 		color: #fff;
+	}
+	/* 退出取景框：和档位按钮同排，但用淡色区分"这是操作、那是档位" */
+	.zoom button.exit {
+		margin-left: 4px;
+		color: #64748b;
+		background: #f8fafc;
+	}
+	.zoom button.exit:hover {
+		color: #1e293b;
+		background: #eef2ff;
 	}
 	.cap-dot {
 		color: #4f46e5;

@@ -266,6 +266,7 @@
 		bind:cap
 		{capPx}
 		onheight={(h) => (mapH = h)}
+		onexit={close}
 	/>
 
 	{#if drill}
@@ -277,7 +278,6 @@
 					<h2>{drill.title}</h2>
 					<p>{drill.desc}</p>
 				</div>
-				<button class="close" onclick={close}>收起 ✕</button>
 			</div>
 
 			<div class="stepsbar">
@@ -468,19 +468,6 @@
 		font-size: 0.8rem;
 		line-height: 1.65;
 		color: #64748b;
-	}
-	.close {
-		flex: none;
-		padding: 0.25rem 0.6rem;
-		border: 1px solid #e2e8f0;
-		border-radius: 999px;
-		background: #f8fafc;
-		color: #64748b;
-		font-size: 0.72rem;
-		cursor: pointer;
-	}
-	.close:hover {
-		color: #4338ca;
 	}
 
 	.stepsbar {

@@ -143,6 +143,14 @@ export interface PosterSpec {
 	panels: PosterPanel[];
 	edges: PosterEdge[];
 	legend?: PosterLegendItem[];
+	/**
+	 * 图例的左下角位置（可选）。
+	 *
+	 * 不给时按"右下角固定偏移"摆——那是给 SD 那张 1700 宽、右下角留白的图用的。
+	 * 图一宽就摆得下；图窄、右边全是面板时（如 LLM 那张），必须由作图处指定位置，
+	 * 否则图例会压在面板上。
+	 */
+	legendAt?: { x: number; y: number };
 }
 
 /** 下钻内容：一个 id 对应一段动画（`arch/drills.ts` 里装配） */
