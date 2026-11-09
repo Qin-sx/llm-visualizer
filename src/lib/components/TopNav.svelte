@@ -3,17 +3,21 @@
 
 	/**
 	 * 顶层板块切换：模型机制（LLM 主页面）/ 扩散模型 / 内核机制（执行调度）/
-	 * 并行机制（TP 切分）/ 硬件机制。
+	 * 并行机制（TP 切分）/ 硬件机制 / 投机解码。
 	 *
 	 * 板块是**平级**的：主线讲「LLM 算什么」，扩散讲「另一类模型算什么」（图生成没有
 	 * 因果掩码、多了一条采样循环，塞进主线的模型下拉会把两套维度体系搅在一起），
 	 * 内核讲「同一份数学在 GPU 上怎么算」，并行讲「切到多张卡上怎么算」，
-	 * 硬件讲「同一段内核在五代芯片上各拆成什么」。
+	 * 硬件讲「同一段内核在五代芯片上各拆成什么」，
+	 * 投机解码讲「训练期多挂的 MTP 头怎么在推理时换成吞吐」。
 	 * 用导航切换而不是塞进「Attention 实现」下拉——否则主线的选择器会被
 	 * 分块大小、并行度这类执行参数污染。
 	 */
-	let { active }: { active: 'model' | 'diffusion' | 'kernel' | 'parallel' | 'hardware' } =
-		$props();
+	let {
+		active
+	}: {
+		active: 'model' | 'diffusion' | 'kernel' | 'parallel' | 'hardware' | 'speculative';
+	} = $props();
 </script>
 
 <nav class="topnav">
@@ -22,6 +26,7 @@
 	<a class="tab" class:on={active === 'kernel'} href={base + '/kernel/'}>内核机制</a>
 	<a class="tab" class:on={active === 'parallel'} href={base + '/parallel/'}>并行机制</a>
 	<a class="tab" class:on={active === 'hardware'} href={base + '/hardware/'}>硬件机制</a>
+	<a class="tab" class:on={active === 'speculative'} href={base + '/speculative/'}>投机解码</a>
 </nav>
 
 <style>
