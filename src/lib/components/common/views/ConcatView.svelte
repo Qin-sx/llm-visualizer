@@ -11,10 +11,10 @@
 	 */
 	import type { ConcatView } from '$lib/core/types';
 	import { concatPhaseMs } from '$lib/core/steps';
-	import { maxAbsOf } from './color';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import { realLabel } from './realShape';
-	import Emph from './Emph.svelte';
+	import { maxAbsOf } from '$lib/components/common/color';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 	let { view, progress = 0 }: { view: ConcatView; progress?: number } = $props();
 

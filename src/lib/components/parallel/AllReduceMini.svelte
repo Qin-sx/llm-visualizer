@@ -6,7 +6,7 @@
 	 * 结果 `Z` 随 `progress` 逐格揭示。
 	 */
 	import type { Mat } from '$lib/core/types';
-	import FlowMat from './FlowMat.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
 
 	let {
 		terms,

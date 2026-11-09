@@ -12,9 +12,9 @@
 	 *
 	 * α 口径镜像主页面 gdn.ts：α_t = exp(−e^(A_log)·softplus(a_t+dt_bias)) ∈ (0,1)。
 	 */
-	import KernelMatrix from './KernelMatrix.svelte';
-	import FlowMat from './FlowMat.svelte';
-	import MatmulMini from './MatmulMini.svelte';
+	import KernelMatrix from '$lib/components/common/KernelMatrix.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
+	import MatmulMini from '$lib/components/common/MatmulMini.svelte';
 	import { linearStateElems, transpose, type LinearTrace } from '$lib/kernels/linear';
 	import type { GdnPhaseId } from '$lib/kernels/linearProgram';
 

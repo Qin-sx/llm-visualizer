@@ -14,8 +14,8 @@
 	 *   dot 阶段 → Q·Kᵀ 逐格揭示；scale 阶段 → S 逐行揭示；
 	 *   softmax 阶段 → P 逐行揭示；av 阶段 → O 逐行揭示。
 	 */
-	import FlowMat from './FlowMat.svelte';
-	import MatmulMini from './MatmulMini.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
+	import MatmulMini from '$lib/components/common/MatmulMini.svelte';
 	import { mhaCacheElems, transpose, type LinearTrace } from '$lib/kernels/linear';
 	import type { MhaPhaseId } from '$lib/kernels/linearProgram';
 

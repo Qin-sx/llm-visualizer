@@ -5,9 +5,9 @@
 	 * 每个矩阵都写真实数字；宽度不够时**只向右延伸**（横向滚动），不换行。
 	 * 切分位置仍用虚线（上方的小条），随「切分」阶段扫过。
 	 */
-	import FlowMat from './FlowMat.svelte';
-	import ShardMatrix from './ShardMatrix.svelte';
-	import MatmulMini from './MatmulMini.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
+	import ShardMatrix from '$lib/components/parallel/ShardMatrix.svelte';
+	import MatmulMini from '$lib/components/common/MatmulMini.svelte';
 	import { rankColor } from '$lib/parallel/config';
 	import { busiestExpert, type MoeTpTrace } from '$lib/parallel/moe-tp';
 	import type { MoePhaseId } from '$lib/parallel/program';

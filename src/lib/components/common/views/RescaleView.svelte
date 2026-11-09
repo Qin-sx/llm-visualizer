@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { FlashBlock } from '$lib/kernels/flash';
-	import KernelMatrix from './KernelMatrix.svelte';
+	import KernelMatrix from '$lib/components/common/KernelMatrix.svelte';
 
 	/**
 	 * online 更新的两行分支：

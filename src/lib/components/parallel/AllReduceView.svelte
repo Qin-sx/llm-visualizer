@@ -6,7 +6,7 @@
 	 * 读者能看到"结果里的每个数 = 各卡同一位置的数之和"。
 	 */
 	import type { Mat } from '$lib/core/types';
-	import MatrixGrid from './MatrixGrid.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
 
 	let {
 		terms,

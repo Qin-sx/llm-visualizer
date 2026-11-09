@@ -8,12 +8,12 @@
 	 * 页面最底下一节是原图与出处：图都来自官方（NVIDIA 博客 / Cornell / CANN / 950 白皮书）。
 	 */
 	import { onMount } from 'svelte';
-	import TopNav from '$lib/components/TopNav.svelte';
-	import ChipAnatomy from '$lib/components/hw/ChipAnatomy.svelte';
-	import ChipPicker from '$lib/components/hw/ChipPicker.svelte';
-	import SpecTable from '$lib/components/hw/SpecTable.svelte';
-	import FigureGallery from '$lib/components/hw/FigureGallery.svelte';
-	import ConfidenceBadge from '$lib/components/hw/ConfidenceBadge.svelte';
+	import TopNav from '$lib/components/common/TopNav.svelte';
+	import ChipAnatomy from '$lib/components/hardware/ChipAnatomy.svelte';
+	import ChipPicker from '$lib/components/hardware/ChipPicker.svelte';
+	import SpecTable from '$lib/components/hardware/SpecTable.svelte';
+	import FigureGallery from '$lib/components/hardware/FigureGallery.svelte';
+	import ConfidenceBadge from '$lib/components/hardware/ConfidenceBadge.svelte';
 	import { CHIPS, CHIP_ORDER, capOf, perCoreTFLOPS } from '$lib/hw/chips';
 	import type { ChipId } from '$lib/hw/types';
 

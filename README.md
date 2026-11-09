@@ -1,8 +1,8 @@
 # LLM Visualizer
 
 可插拔地拆解大模型的**注意力**与 **MoE** 内部机制 —— 按代表模型（DeepSeek R1 / V4-Flash）的
-结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看；另一条线是**内核机制**，
-看同一份 softmax 在 GPU 上怎么被分块执行（FlashAttention）。
+结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看。另有五条平行的线：
+**扩散模型 / 内核机制（FlashAttention 与执行调度）/ 并行机制（TP 切分）/ 硬件机制 / 投机解码（MTP）**。
 
 > 讲的是**机制**，不是知识：维度按所选模型的结构等比缩小，权重是固定 seed 的随机值。
 
@@ -78,10 +78,16 @@ src/lib/
   flows/       流程：llm（Embedding → Attention → FFN/MoE → LM Head）
   kernels/     内核机制：flash.ts（分块数学）+ program.ts（循环 / 游标 / 播放器）
   model/       参考模型：代表模型配置、随机权重、前向
-  components/  渲染层：12 种张量视图（矩阵乘 / 掩码 / 拼接 / 变换 / 加权求和 / 查表 / 缓存
-               以及 shape / row / matrix / tiles / bars），不认识视图来自哪个算子
+  arch/        海报：posters/{llm,diffusion,sd15}.ts + 布局 / 连线 / 主题
+  components/  渲染层，按顶层板块分目录：
+               common/         共用件：导航、播放器、步骤面板、海报、矩阵排版、Dataflow
+               common/views/   11 种张量视图（矩阵乘 / 掩码 / 拼接 / 变换 / 查表 / 缓存 …）
+               kernel/         内核机制：分块调度网格、Linear vs MHA 画布
+               parallel/       并行机制：TP 切分画布、all-reduce、rank 泳道
+               hardware/       硬件机制：芯片解剖、规格表、图集
+               speculative/    投机解码：MTP 训练 / 推理图
   overlays/    并行 / 量化标注（只留接口，尚未实现）
-src/routes/    页面：主页面（模型机制）+ kernel（内核机制）+ licenses
+src/routes/    主页面（模型机制）+ diffusion / kernel / parallel / hardware / speculative / licenses
 scripts/verify.ts   端到端校验
 ```
 

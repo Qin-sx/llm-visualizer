@@ -47,7 +47,7 @@ import {
 } from '../src/lib/core/steps';
 import { createPlayer } from '../src/lib/core/timeline';
 import { matmul, ropeApply, silu, softmaxRow, transpose } from '../src/lib/core/mat';
-import { realLabel } from '../src/lib/components/realShape';
+import { realLabel } from '../src/lib/components/common/realShape';
 import { initWeights } from '../src/lib/model/init';
 import type { MhaTrace } from '../src/lib/slots/attention/mha';
 import type { MlaTrace } from '../src/lib/slots/attention/mla';

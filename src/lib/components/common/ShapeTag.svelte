@@ -6,7 +6,7 @@
 		note,
 		accent = false
 	}: { name: string; shape: number[]; note?: string; accent?: boolean } = $props();
-	import Emph from './Emph.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
 </script>
 
 <div class="shape-tag" class:accent>

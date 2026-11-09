@@ -8,7 +8,7 @@
 	 * 图是静态的：不参与动画计时，只把本步正在算的节点高亮出来。
 	 */
 	import type { DataflowEdge, DataflowNode, DataflowSpec } from '$lib/core/types';
-	import Emph from './Emph.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 	let { spec }: { spec: DataflowSpec } = $props();
 

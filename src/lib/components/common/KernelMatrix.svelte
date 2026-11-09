@@ -1,5 +1,5 @@
 <script lang="ts">
-	import MatrixGrid from './MatrixGrid.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
 
 	/**
 	 * 内核页的小矩阵卡片：标题 + 可选注解 + 矩阵网格。

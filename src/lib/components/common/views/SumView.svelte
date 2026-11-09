@@ -13,10 +13,10 @@
 	 */
 	import type { SumView } from '$lib/core/types';
 	import { sumPhaseMs } from '$lib/core/steps';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import ValueRow from './ValueRow.svelte';
-	import { realLabel } from './realShape';
-	import Emph from './Emph.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import ValueRow from '$lib/components/common/ValueRow.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 	let {
 		view,

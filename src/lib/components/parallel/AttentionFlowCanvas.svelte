@@ -16,9 +16,9 @@
 	 *
 	 * 每行从左到右依次揭示；宽度不够时整体横向滚动。
 	 */
-	import FlowMat from './FlowMat.svelte';
-	import MatmulMini from './MatmulMini.svelte';
-	import ShardMatrix from './ShardMatrix.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
+	import MatmulMini from '$lib/components/common/MatmulMini.svelte';
+	import ShardMatrix from '$lib/components/parallel/ShardMatrix.svelte';
 	import { rankColor } from '$lib/parallel/config';
 	import type { AttnTpTrace } from '$lib/parallel/attention-tp';
 	import type { AttentionPhaseId } from '$lib/parallel/program';

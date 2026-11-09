@@ -17,12 +17,12 @@
  */
 import type { MaskView, MatRef, TransformView } from '$lib/core/types';
 import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
-	import MaskGrid from './MaskView.svelte';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import ValueRow from './ValueRow.svelte';
-	import { realLabel } from './realShape';
-	import Emph from './Emph.svelte';
-	import Formula from './Formula.svelte';
+	import MaskGrid from '$lib/components/common/views/MaskView.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import ValueRow from '$lib/components/common/ValueRow.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
+	import Emph from '$lib/components/common/Emph.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
 
 	let {
 		view,

@@ -15,9 +15,9 @@
 	 * "每个 token 都走同一套运算"就是这一页。
 	 */
 	import type { LoopView } from '$lib/core/types';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import Formula from './Formula.svelte';
-	import { realLabel } from './realShape';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
 	import { MIN_PHASE_MS, MS_PER_CELL, phaseCells } from '$lib/core/steps';
 
 	let {

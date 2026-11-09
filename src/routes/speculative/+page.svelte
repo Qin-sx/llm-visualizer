@@ -14,15 +14,15 @@
 	import { buildTrainDrills, buildInferDrills, WORDS as MTP_WORDS } from '$lib/mtp/flow';
 	import { createPlayer, type Player } from '$lib/core/timeline';
 	import type { Step } from '$lib/core/types';
-	import Formula from '$lib/components/Formula.svelte';
-	import Emph from '$lib/components/Emph.svelte';
-	import StepPanel from '$lib/components/StepPanel.svelte';
-	import TopNav from '$lib/components/TopNav.svelte';
-	import PlayerBar from '$lib/components/Player.svelte';
-	import MtpDiagram from '$lib/components/mtp/MtpDiagram.svelte';
-	import InferDraft from '$lib/components/mtp/InferDraft.svelte';
-	import InferTarget from '$lib/components/mtp/InferTarget.svelte';
-	import InferVerify from '$lib/components/mtp/InferVerify.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
+	import StepPanel from '$lib/components/common/StepPanel.svelte';
+	import TopNav from '$lib/components/common/TopNav.svelte';
+	import PlayerBar from '$lib/components/common/Player.svelte';
+	import MtpDiagram from '$lib/components/speculative/MtpDiagram.svelte';
+	import InferDraft from '$lib/components/speculative/InferDraft.svelte';
+	import InferTarget from '$lib/components/speculative/InferTarget.svelte';
+	import InferVerify from '$lib/components/speculative/InferVerify.svelte';
 
 	/**
 	 * 投机解码 · DeepSeek MTP（arXiv 2412.19437 §2.2 / Figure 3）。
@@ -125,9 +125,9 @@
 	let part = $state<string | null>(null);
 	const drill = $derived(part ? (drills[part] ?? null) : null);
 	const steps = $derived(drill ? drill.steps : EMPTY);
+	let sIdx = $state(0);
 	const step = $derived(steps[Math.min(sIdx, steps.length - 1)] ?? null);
 
-	let sIdx = $state(0);
 	let sProg = $state(0);
 	let sInStep = $state(0);
 	let sPlaying = $state(false);

@@ -6,10 +6,10 @@
 	 * 两张画布的布局参照并行机制页：一页画完、阶段只改揭示进度、横向滚动。
 	 */
 	import { untrack } from 'svelte';
-	import PlayerBar from './Player.svelte';
-	import MhaFlowCanvas from './MhaFlowCanvas.svelte';
-	import LinearFlowCanvas from './LinearFlowCanvas.svelte';
-	import GdnFlowCanvas from './GdnFlowCanvas.svelte';
+	import PlayerBar from '$lib/components/common/Player.svelte';
+	import MhaFlowCanvas from '$lib/components/kernel/MhaFlowCanvas.svelte';
+	import LinearFlowCanvas from '$lib/components/kernel/LinearFlowCanvas.svelte';
+	import GdnFlowCanvas from '$lib/components/kernel/GdnFlowCanvas.svelte';
 	import { computeLinear, type LinearTrace, type PhiKind } from '$lib/kernels/linear';
 	import {
 		buildGdnProgram,

@@ -12,7 +12,7 @@
 	 * 两边的格子**一样大**，所以"面积差"就是"缓存差"——这正是 MLA 的立身之本。
 	 */
 	import type { KvCacheView } from '$lib/core/types';
-	import MatrixGrid from './MatrixGrid.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
 
 	let { view, progress = 0 }: { view: KvCacheView; progress?: number } = $props();
 

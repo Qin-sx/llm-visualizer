@@ -5,7 +5,7 @@
 	 * 这是矩阵乘过程动画的基本单元——A 的当前行、B 的当前列会被高亮，
 	 * C 里还没算出来的格子显示为空白。
 	 */
-	import { cellColor, cellTextColor, fmtCell, maxAbsOf } from './color';
+	import { cellColor, cellTextColor, fmtCell, maxAbsOf } from '$lib/components/common/color';
 	import type { MatrixBand } from '$lib/core/types';
 
 	let {

@@ -14,10 +14,10 @@
 	 * `onehot · W_E`，但那不是 embedding 的真实语义，所以单列一种视图。
 	 */
 	import type { LookupView, MatRef } from '$lib/core/types';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import ValueRow from './ValueRow.svelte';
-	import { realLabel } from './realShape';
-	import Emph from './Emph.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import ValueRow from '$lib/components/common/ValueRow.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 	let { view, progress = 0 }: { view: LookupView; progress?: number } = $props();
 

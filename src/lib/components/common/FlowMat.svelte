@@ -6,7 +6,7 @@
 	 * `(b,s,h)` / `(b,s,h)*(h,h'/N)` 这种"操作数形状"标注，让流程图的每块矩阵
 	 * 都能一眼看出它是什么、从哪来。
 	 */
-	import KernelMatrix from './KernelMatrix.svelte';
+	import KernelMatrix from '$lib/components/common/KernelMatrix.svelte';
 
 	let {
 		title,

@@ -285,13 +285,13 @@
 		d={linkAB.d}
 		class="link-h"
 		pathLength="1"
-		style="stroke-dasharray:1;stroke-dashoffset:{1 - Math.min(1, lvlB / 0.3).toFixed(3)};opacity:{Math.min(1, lvlB / 0.15).toFixed(3)}"
+		style="stroke-dasharray:1;stroke-dashoffset:{(1 - Math.min(1, lvlB / 0.3)).toFixed(3)};opacity:{Math.min(1, lvlB / 0.15).toFixed(3)}"
 	/>
 	<path
 		d={linkBC.d}
 		class="link-h"
 		pathLength="1"
-		style="stroke-dasharray:1;stroke-dashoffset:{1 - Math.min(1, lvlC / 0.3).toFixed(3)};opacity:{Math.min(1, lvlC / 0.15).toFixed(3)}"
+		style="stroke-dasharray:1;stroke-dashoffset:{(1 - Math.min(1, lvlC / 0.3)).toFixed(3)};opacity:{Math.min(1, lvlC / 0.15).toFixed(3)}"
 	/>
 	<g style="opacity:{Math.max(0, Math.min(1, (lvlB - 0.2) / 0.4)).toFixed(3)}">
 		<text x={(CX[0] + R.hpill.w / 2 + COL_X[1]) / 2} y={R.hpill.y + R.hpill.h / 2 - 9} class="h-t">h 从左边一列来</text>

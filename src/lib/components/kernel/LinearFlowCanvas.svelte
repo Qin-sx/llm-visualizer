@@ -17,8 +17,8 @@
 	 *   phi 阶段 → φ(Q) / φ(K)ᵀ 操作数逐格出现（过核函数）；
 	 *   kv 阶段 → Y 逐格揭示；qy 阶段 → O 逐格揭示。
 	 */
-	import FlowMat from './FlowMat.svelte';
-	import MatmulMini from './MatmulMini.svelte';
+	import FlowMat from '$lib/components/common/FlowMat.svelte';
+	import MatmulMini from '$lib/components/common/MatmulMini.svelte';
 	import { linearStateElems, type LinearTrace } from '$lib/kernels/linear';
 	import type { LinearPhaseId } from '$lib/kernels/linearProgram';
 

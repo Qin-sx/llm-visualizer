@@ -20,19 +20,19 @@
 		type FlashProgram,
 		type ProgramPlayer
 	} from '$lib/kernels/program';
-	import Formula from '$lib/components/Formula.svelte';
-	import MatrixGrid from '$lib/components/MatrixGrid.svelte';
-	import ValueRow from '$lib/components/ValueRow.svelte';
-	import TopNav from '$lib/components/TopNav.svelte';
-	import BlockGrid from '$lib/components/BlockGrid.svelte';
-	import KernelMatrix from '$lib/components/KernelMatrix.svelte';
-	import MatmulView from '$lib/components/MatmulView.svelte';
-	import RescaleView from '$lib/components/RescaleView.svelte';
-	import RowSumView from '$lib/components/RowSumView.svelte';
-	import TransformView from '$lib/components/TransformView.svelte';
-	import MaskView from '$lib/components/MaskView.svelte';
-	import PlayerBar from '$lib/components/Player.svelte';
-	import KernelLinearTab from '$lib/components/KernelLinearTab.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import ValueRow from '$lib/components/common/ValueRow.svelte';
+	import TopNav from '$lib/components/common/TopNav.svelte';
+	import BlockGrid from '$lib/components/kernel/BlockGrid.svelte';
+	import KernelMatrix from '$lib/components/common/KernelMatrix.svelte';
+	import MatmulView from '$lib/components/common/views/MatmulView.svelte';
+	import RescaleView from '$lib/components/common/views/RescaleView.svelte';
+	import RowSumView from '$lib/components/common/views/RowSumView.svelte';
+	import TransformView from '$lib/components/common/views/TransformView.svelte';
+	import MaskView from '$lib/components/common/views/MaskView.svelte';
+	import PlayerBar from '$lib/components/common/Player.svelte';
+	import KernelLinearTab from '$lib/components/kernel/KernelLinearTab.svelte';
 	import type {
 		MatmulView as MatmulViewSpec,
 		TransformView as TransformViewSpec,

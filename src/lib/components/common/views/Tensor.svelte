@@ -6,19 +6,19 @@
 	 * `progress`（当前步内进度 0..1）会传给需要做动画的视图。
 	 */
 	import type { TensorView } from '$lib/core/types';
-	import ConcatView from './ConcatView.svelte';
-	import KvCacheView from './KvCacheView.svelte';
-	import LoopView from './LoopView.svelte';
-	import LookupView from './LookupView.svelte';
-	import MaskView from './MaskView.svelte';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import MatmulView from './MatmulView.svelte';
-	import ShapeTag from './ShapeTag.svelte';
-	import SumView from './SumView.svelte';
-	import TransformView from './TransformView.svelte';
-	import ValueRow from './ValueRow.svelte';
-	import Emph from './Emph.svelte';
-	import { realLabel } from './realShape';
+	import ConcatView from '$lib/components/common/views/ConcatView.svelte';
+	import KvCacheView from '$lib/components/common/views/KvCacheView.svelte';
+	import LoopView from '$lib/components/common/views/LoopView.svelte';
+	import LookupView from '$lib/components/common/views/LookupView.svelte';
+	import MaskView from '$lib/components/common/views/MaskView.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import MatmulView from '$lib/components/common/views/MatmulView.svelte';
+	import ShapeTag from '$lib/components/common/ShapeTag.svelte';
+	import SumView from '$lib/components/common/views/SumView.svelte';
+	import TransformView from '$lib/components/common/views/TransformView.svelte';
+	import ValueRow from '$lib/components/common/ValueRow.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
 
 	/**
 	 * `cellSize`：标了 `fillWidth` 的行由 `StepPanel` 量出来（"占满可用宽度"的格子边长），

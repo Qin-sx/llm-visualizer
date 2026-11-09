@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { FlashBlock } from '$lib/kernels/flash';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import KernelMatrix from './KernelMatrix.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import KernelMatrix from '$lib/components/common/KernelMatrix.svelte';
 
 	/**
 	 * ℓ̃ = rowsum(P̃)：把 P̃ 一列一列加到行和里。

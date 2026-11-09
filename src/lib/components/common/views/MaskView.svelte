@@ -14,8 +14,8 @@
 	 * 当前段的注解显示在进度条里。缺省 = 整块一次逐行（现状）。
 	 */
 	import type { MaskView } from '$lib/core/types';
-	import { cellColor, cellTextColor, fmtCell, maxAbsOf } from './color';
-	import Emph from './Emph.svelte';
+	import { cellColor, cellTextColor, fmtCell, maxAbsOf } from '$lib/components/common/color';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 let {
 	view,

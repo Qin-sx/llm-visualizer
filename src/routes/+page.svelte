@@ -11,10 +11,10 @@
 	import { buildLlmPoster } from '$lib/arch/posters/llm';
 	import { allNodes } from '$lib/arch/layout';
 	import type { PosterCap } from '$lib/arch/types';
-	import Poster from '$lib/components/Poster.svelte';
-	import StepPanel from '$lib/components/StepPanel.svelte';
-	import PlayerBar from '$lib/components/Player.svelte';
-	import TopNav from '$lib/components/TopNav.svelte';
+	import Poster from '$lib/components/common/Poster.svelte';
+	import StepPanel from '$lib/components/common/StepPanel.svelte';
+	import PlayerBar from '$lib/components/common/Player.svelte';
+	import TopNav from '$lib/components/common/TopNav.svelte';
 
 	/**
 	 * **代表模型**：注意力与 FFN 都按层定下来，所以 UI 上不是"自由组合插件"，

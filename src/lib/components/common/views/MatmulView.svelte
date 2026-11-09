@@ -19,10 +19,10 @@
 	import type { EwiseView, MatRef, MatmulView } from '$lib/core/types';
 	import { refKey } from '$lib/core/overview';
 	import { matmulCellSize, MIN_PHASE_MS, MS_PER_CELL, phaseCells } from '$lib/core/steps';
-	import MatrixGrid from './MatrixGrid.svelte';
-	import { realLabel } from './realShape';
-	import Emph from './Emph.svelte';
-	import Formula from './Formula.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
+	import { realLabel } from '$lib/components/common/realShape';
+	import Emph from '$lib/components/common/Emph.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
 
 	let {
 		view,

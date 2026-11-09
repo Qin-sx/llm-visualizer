@@ -9,7 +9,7 @@
 	 */
 	import type { Mat } from '$lib/core/types';
 	import { rankColor } from '$lib/parallel/config';
-	import MatrixGrid from './MatrixGrid.svelte';
+	import MatrixGrid from '$lib/components/common/MatrixGrid.svelte';
 
 	let {
 		title,

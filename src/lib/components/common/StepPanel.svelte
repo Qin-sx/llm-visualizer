@@ -8,10 +8,10 @@
 		stepDurationMs
 	} from '$lib/core/steps';
 	import { untrack } from 'svelte';
-	import Dataflow from './Dataflow.svelte';
-	import Formula from './Formula.svelte';
-	import Tensor from './Tensor.svelte';
-	import Emph from './Emph.svelte';
+	import Dataflow from '$lib/components/common/Dataflow.svelte';
+	import Formula from '$lib/components/common/Formula.svelte';
+	import Tensor from '$lib/components/common/views/Tensor.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
 
 	let {
 		step,

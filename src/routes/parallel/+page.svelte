@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import TopNav from '$lib/components/TopNav.svelte';
-	import PlayerBar from '$lib/components/Player.svelte';
-	import MoeFlowCanvas from '$lib/components/MoeFlowCanvas.svelte';
-	import AttentionFlowCanvas from '$lib/components/AttentionFlowCanvas.svelte';
+	import TopNav from '$lib/components/common/TopNav.svelte';
+	import PlayerBar from '$lib/components/common/Player.svelte';
+	import MoeFlowCanvas from '$lib/components/parallel/MoeFlowCanvas.svelte';
+	import AttentionFlowCanvas from '$lib/components/parallel/AttentionFlowCanvas.svelte';
 	import { PARALLEL_CFG, TP_CHOICES, type TpSize } from '$lib/parallel/config';
 	import { buildAttentionTp } from '$lib/parallel/attention-tp';
 	import { buildMoeTp } from '$lib/parallel/moe-tp';
