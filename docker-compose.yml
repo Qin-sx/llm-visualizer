@@ -44,18 +44,39 @@ services:
     command: npm run dev -- --host 0.0.0.0 --port ${PORT:-9000}
 
   # 类型检查
+  #
+  # `check` / `verify` / `build` 都会让 SvelteKit 重写 `/app/.svelte-kit`
+  # （`svelte-kit sync` 生成路由清单与入口）。那个目录在 bind mount 里，
+  # 不隔开就会写回宿主机；而正在跑的 dev server 用的是**同一个**目录，
+  # 它的 vite 监听到半截改写，只会加载到一份不完整的路由清单，
+  # 之后所有子路由 404，直到重启 dev。
+  #
+  # 所以这三个一次性服务的 `/app/.svelte-kit` 挂匿名卷：它们在自己那份里生成。
+  # `--rm` 会连匿名卷一起删，不留垃圾。
   check:
     <<: *node
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+      - /app/.svelte-kit
     command: npm run check
 
   # 端到端校验：在 Node 里直接跑参考模型与插件，检查数学正确性
   verify:
     <<: *node
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+      - /app/.svelte-kit
     command: npm run verify
 
   # 构建静态站点
   build:
     <<: *node
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+      - /app/.svelte-kit
     command: npm run build
 
 volumes:

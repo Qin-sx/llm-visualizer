@@ -1,16 +1,17 @@
 <script lang="ts">
 	import '$lib/slots'; // 副作用：注册全部算子插件
 	import '$lib/flows'; // 副作用：注册全部流程
-	import { untrack } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { base } from '$app/paths';
 	import { getFlow, getSemantics, listImplementationsFor } from '$lib/core/registry';
 	import { getModel, layerKind, MODELS, type ModelSpec } from '$lib/model/config';
 	import { buildLlmFlow, LLM_STAGE_TOGGLES, type LlmFlowResult } from '$lib/flows/llm';
 	import { createPlayer, type Player } from '$lib/core/timeline';
 	import { animateHandoffs, resetHandoffs } from '$lib/core/handoff';
-	import { buildOverviewItems } from '$lib/core/overview';
-	import Overview from '$lib/components/Overview.svelte';
-	import Pipeline from '$lib/components/Pipeline.svelte';
+	import { buildLlmPoster } from '$lib/arch/posters/llm';
+	import { allNodes } from '$lib/arch/layout';
+	import type { PosterCap } from '$lib/arch/types';
+	import Poster from '$lib/components/Poster.svelte';
 	import StepPanel from '$lib/components/StepPanel.svelte';
 	import PlayerBar from '$lib/components/Player.svelte';
 	import TopNav from '$lib/components/TopNav.svelte';
@@ -19,7 +20,7 @@
 	 * **代表模型**：注意力与 FFN 都按层定下来，所以 UI 上不是"自由组合插件"，
 	 * 而是"选一个代表模型 + 选一层"。非法组合（如 MLA 配 V4）因此根本不存在。
 	 */
-	let modelId = $state('qwen3.8');
+	let modelId = $state('v4.1-flash');
 	const model = $derived(getModel(modelId));
 	const layerList = $derived(Array.from({ length: model.cfg.num_layers }, (_, i) => i));
 	/**
@@ -56,9 +57,18 @@
 	});
 
 	/**
-	 * 关掉的阶段：默认按流程声明的 `defaultOn` 来（Attention / FFN-MoE / Residual 开，
-	 * Embedding / LM Head 关）。关掉的阶段**根本不进流程**——步骤、流程图节点、
-	 * 总览都跟着消失，而不是渲染出来再藏起来。
+	 * **换模型那一帧**取一个合法的语义 id。
+	 *
+	 * `attnId` 是用户状态，上面那个 effect 要等渲染之后才把它改成新模型的可选项；
+	 * 而渲染本身会拿 `attnId` 去查插件名（`attnNameOf`），空串会 `getSemantics('')` 抛错，
+	 * 整个更新就此中断——表现是"下拉选了 R1，图还停在 Qwen"。所以读的地方一律走这个兜底。
+	 */
+	const attnIdSafe = $derived(model.attnChoices.includes(attnId) ? attnId : (model.attnChoices[0] ?? attnId));
+
+	/**
+	 * 关掉的阶段：默认按流程声明的 `defaultOn` 来（现在六个都默认开，所以初始为空）。
+	 * 关掉的阶段**根本不进流程**——步骤、流程图节点、总览都跟着消失，
+	 * 而不是渲染出来再藏起来。
 	 * 只按**初始模型**初始化一次（换模型后的差异由 `togglesFor` 的派生过滤处理）。
 	 */
 	// svelte-ignore state_referenced_locally
@@ -128,11 +138,21 @@
 
 	// 换模型 / 换插件 / 换层 → 重算数据并重建时间轴
 	$effect(() => {
-		const result = buildLlmFlow({ modelId, attnId, attnImplId, ffnId: 'auto', layer, off: offStages });
+		const result = buildLlmFlow({ modelId, attnId: attnIdSafe, attnImplId, ffnId: 'auto', layer, off: offStages });
 		resetHandoffs();
 		lastHandoffStep = -1; // 让下面的 effect 重新采集位置基线
 		demo = result;
 		attachPlayer(result);
+		// 海报上点了"当前阶段没打开"的框：阶段刚被打开，流程重建完接着跳过去
+		if (pendingSeek) {
+			const idx = result.steps.findIndex((s) => s.id === pendingSeek);
+			pendingSeek = null; // 找不到就作废：留着会在下一次无关重建时莫名其妙跳一步
+			if (idx >= 0) {
+				player?.seekStep(idx);
+				player?.play();
+				following = true;
+			}
+		}
 	});
 
 	$effect(() => {
@@ -142,23 +162,131 @@
 		requestAnimationFrame(animateHandoffs);
 	});
 
-	// ── 流程总览（渲染在流水线下方） ──────────────
-	const overviewItems = $derived(buildOverviewItems(demo.steps));
-
+	// ── 架构海报（顶部流程图） ────────────────────
 	const currentStepId = $derived(demo.steps[stepIndex]?.id ?? '');
 
-	/** 点总览里的方块 → 跳到对应步骤（总览自己会画出这一步的来源线） */
-	function jumpToStep(stepId: string) {
+	/** 这一层落在哪个分段（V4.1 的编码器 / 解码器），没有分段就 undefined */
+	function segmentOf(m: ModelSpec, l: number): string | undefined {
+		let cur: { label: string; from: number } | undefined;
+		for (const s of m.layerSegments ?? []) if (s.from <= l) cur = s;
+		return cur?.label;
+	}
+
+	/**
+	 * 海报的入参**全部取自 `demo`**，不混用页面的 `layer` / `model`：
+	 * 换模型那一帧 `demo` 还是旧模型的流程，混着读会让图和数据对不上。
+	 */
+	const poster = $derived(
+		buildLlmPoster({
+			modelName: demo.model.name,
+			layer: demo.layer,
+			layerCount: demo.model.cfg.num_layers,
+			layerLabel: demo.model.layerLabels[demo.layer] ?? '',
+			layerSegment: segmentOf(demo.model, demo.layer),
+			attnName: demo.attn.name,
+			attnId: demo.attn.semantics.id,
+			ffnName: demo.ffnSpec.name,
+			ffnId: demo.ffnSpec.id,
+			residual: demo.model.residual,
+			cfg: demo.model.cfg,
+			real: demo.model.real,
+			steps: demo.steps.map((s) => s.id),
+			on: new Set(demo.stages.map((s) => s.id))
+		})
+	);
+
+	/**
+	 * 海报下方那行说明。
+	 *
+	 * 图上的尺寸标的是**真实模型**（与下方动画的「真实 [8 × 20480]」同一套），
+	 * 只有序列长度和层数沿用演示值——所以这里点名真实层数，免得读者以为整模型就 8 层。
+	 */
+	const posterCaption = $derived(
+		`← 左列纵向主干是这一层的真实数据通路（从下往上：token → 词向量 → 每层 → 下一个 token），` +
+			`右侧虚线面板是对应模块的放大；框上的尺寸都是真实模型的（真实 ${demo.model.real.num_layers} 层，` +
+			`序列长度与层数沿用演示值）。点任意可点的框，海报吸顶成取景框、下方动画跳到那一步开始播；` +
+			`播放时当前步骤代表的框会亮。`
+	);
+
+	/** 当前步骤代表的框（一个步骤可能同时命中主干框和面板卡片），播放时它们会亮 */
+	const litIds = $derived(
+		allNodes(poster)
+			.filter((n) => n.picks?.includes(currentStepId))
+			.map((n) => n.id)
+	);
+
+	let stageEl = $state<HTMLElement>();
+
+	// ── 取景框（吸顶的海报）─────────────────────────────────────
+	/**
+	 * 跟扩散页搬过来的一套：点开一个框就进"取景框模式"——海报吸顶、只留一条
+	 * 定高的窗口，动画塞进它下面那块定高的区域里自己滚，两块永远同屏。
+	 *
+	 * 模型页没有下钻层级，所以这里的"展开"不是哪一段，而是"你在看动画"：
+	 * 点任意可点的框就进，点「退出 ✕」回整张图。
+	 */
+	let following = $state(false);
+	/** 取景框档位：不是"占视口百分之几"，而是"给下面的动画留多少" */
+	let cap = $state<PosterCap>('m');
+	const LEAVE: Record<PosterCap, number> = { s: 620, m: 480, l: 380 };
+	let vh = $state(0);
+	/** 图块实际高度（由 Poster 报上来） */
+	let mapH = $state(0);
+	/** 说明行 ~44 + 上下留白 32：不扣掉的话 LEAVE 承诺的高度会被说明行吃掉 */
+	const CHROME = 76;
+	const capPx = $derived(vh ? Math.max(200, vh - LEAVE[cap] - CHROME) : null);
+	/** 动画区高度 = 视口 − 图块 − 留白；定死它、内部滚动，动画就不会被图盖住 */
+	const paneH = $derived(vh && mapH ? Math.max(280, vh - mapH - 32) : null);
+
+	/** 当前步骤落在哪块面板里（没有就 null，取景框滚回顶部） */
+	const activePanel = $derived(
+		poster.panels.find((p) => p.cards.some((c) => c.picks?.includes(currentStepId)))?.id ?? null
+	);
+
+	/**
+	 * 步骤 id → 它属于哪个「展示阶段」，用作兜底。
+	 *
+	 * 正常路径下用不到：关掉的阶段连面板和主干框都不画（`llm.ts` 里按 `on` 上屏），
+	 * 海报上根本没有指向"没在流程里"的步骤的框。留着是防止将来某块面板跨阶段引用。
+	 */
+	const STAGE_OF: [RegExp, string][] = [
+		[/^(mhc|residual)-/, 'residual'],
+		[/^engram-/, 'engram'],
+		[/^embed-lookup$/, 'embedding-lookup'],
+		[/^lm-head-project$/, 'lm-head']
+	];
+
+	/** 打开阶段后要跳的那一步（阶段重建是异步的，先记下来，重建完再 seek） */
+	let pendingSeek: string | null = null;
+
+	/** 点海报上的框 → 跳到它代表的那一步，并把下方动画滚进视野 */
+	function pickOnPoster(stepId: string) {
 		const i = demo.steps.findIndex((s) => s.id === stepId);
-		if (i >= 0) player?.seekStep(i);
+		if (i < 0) {
+			/*
+			 * 兜底：这一步所在的阶段被关掉了，先把阶段打开，等流程重建完再跳
+			 * （重建在 $effect 里，见 pendingSeek）。
+			 */
+			const stage = STAGE_OF.find(([re]) => re.test(stepId))?.[1];
+			if (stage && offStages.includes(stage)) {
+				pendingSeek = stepId;
+				offStages = offStages.filter((x) => x !== stage);
+			}
+			return;
+		}
+		/*
+		 * seekStep 内部会先 pause，只把播放头挪到这一步的第 0 帧——单步内容是按进度
+		 * 逐渐显形的，停在第 0 帧就是一片空白。所以紧接着 play：点一下框 = "从这一步
+		 * 放给我看"（和扩散模型页点开分段后自动播的做法一致）。
+		 */
+		player?.seekStep(i);
+		player?.play();
+		// 点框 = "我要看这一步"：进/留在取景框模式，海报吸顶、动画在下面定高区里播
+		following = true;
 	}
 
 	const steps = $derived(demo.steps);
 	const currentStep = $derived(steps[stepIndex] ?? null);
-	/** 当前步骤落在哪个阶段（流水线高亮用） */
-	const activeStage = $derived(
-		demo.segments.find((s) => stepIndex >= s.from && stepIndex < s.to)?.stage ?? ''
-	);
 
 	/**
 	 * 某一层用的注意力插件名（逐层固定时给 UI 显示用）。
@@ -167,7 +295,41 @@
 	 * 还是旧模型的流程（重建它的 `$effect` 在渲染之后才跑），新模型的 layerList 先渲染、
 	 * 旧模型的 attnByLayer 只有 4 项——层号超出时 `?? attnId` 落到空串，`getSemantics('')`
 	 */
-	const attnNameOf = (l: number) => getSemantics(model.attnByLayer[l] ?? attnId).name;
+	const attnNameOf = (l: number) => getSemantics(model.attnByLayer[l] ?? attnIdSafe).name;
+
+	/** 视口高度：档位换算和动画区高度都要它 */
+	function trackViewport(): () => void {
+		const update = () => (vh = window.innerHeight);
+		update();
+		window.addEventListener('resize', update);
+		return () => window.removeEventListener('resize', update);
+	}
+
+	/**
+	 * 进取景框后把页面贴到底：海报吸顶、动画区整块露出来（扩散页同款做法）。
+	 * 必须等 `mapH` / `paneH` 落地再滚——图一换档就变矮，浏览器的 scroll anchoring
+	 * 会晚一帧把 scrollY 又拽回去。
+	 */
+	$effect(() => {
+		void following;
+		void cap;
+		void vh;
+		void mapH;
+		void paneH;
+		if (!following || !vh) return;
+		const id = requestAnimationFrame(() => {
+			window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+		});
+		return () => cancelAnimationFrame(id);
+	});
+
+	onMount(() => trackViewport());
+
+	/** 退出取景框：回整张图，同时回到页面顶部（否则会停在"底部"那种错觉里） */
+	function exitViewfinder() {
+		following = false;
+		window.scrollTo({ top: 0, behavior: 'smooth' });
+	}
 
 	function handleSpeed(v: number) {
 		speed = v;
@@ -175,7 +337,7 @@
 	}
 </script>
 
-<main>
+<main class:following>
 	<header>
 		<div class="brand">
 			<h1>LLM<span>Visualizer</span></h1>
@@ -254,7 +416,7 @@
 					{@const engramAway = t.id === 'engram' && !layerHasEngram}
 					<button
 						class="stage-chip"
-						class:active={!offStages.includes(t.id)}
+						class:active={!offStages.includes(t.id) && !engramAway}
 						class:unavailable={engramAway}
 						title={
 							engramAway
@@ -273,18 +435,31 @@
 		</div>
 	</section>
 
-	<Pipeline
-		stages={demo.stages}
-		{activeStage}
-		{layer}
-		layerCount={model.cfg.num_layers}
-	/>
+	<!--
+		顶部从"两条阶段的流水线 + 一格一算子的总览"换成一张整体架构海报：
+		左边纵向主干是这一层真实的数据通路（自下而上），右边三块虚线面板是放大——
+		注意力、FFN/专家、残差。每块框都挂着它代表的步骤 id，播放时自己亮，
+		点一下就把下方动画跳到那一步。设计范式与 /diffusion 的总图一致。
+	-->
+	<section class="chart">
+		<Poster
+			spec={poster}
+			lit={litIds}
+			onpick={pickOnPoster}
+			pinned={following}
+			active={following ? activePanel : null}
+			bind:cap
+			{capPx}
+			onheight={(h) => (mapH = h)}
+			onexit={exitViewfinder}
+			caption={posterCaption}
+		/>
+	</section>
 
-	<!-- 流程总览放在流水线**下面**：先看清"整条链有哪几个阶段、当前在哪一段"，
-	     再看展开的算子细节 -->
-	<Overview items={overviewItems} activeStepId={currentStepId} onpick={jumpToStep} />
-
-	<section class="stage">
+	<!-- 图在上、动画在下：进取景框后这个容器高度按"视口 − 图块"算死，内部自己滚，两块互不遮挡 -->
+	<div class="vf" class:capped={following && !!paneH} style={following && paneH ? `height:${paneH}px` : ''}>
+	<div class="vf-scroll">
+	<section class="stage" bind:this={stageEl}>
 		{#if currentStep}
 			<!-- 页级 ▶ 是"接管"：先把底部总播放器停下，否则它下一帧就把控制权抢回去、画面跳一下；
 			     交还时把总播放器挪到"本页播到的位置"，交还的一瞬间也不会跳 -->
@@ -315,6 +490,7 @@
 		<p class="lic"><a href={base + '/kernel/'}>内核机制：FlashAttention 怎么分块执行 →</a></p>
 		<p class="lic"><a href={base + '/licenses/'}>第三方许可 →</a></p>
 	</aside>
+	</div>
 
 	{#if steps.length > 0}
 		<footer>
@@ -333,6 +509,7 @@
 			/>
 		</footer>
 	{/if}
+	</div>
 </main>
 
 <style>
@@ -518,6 +695,13 @@
 		font-size: 0.62rem;
 		color: #94a3b8;
 	}
+	/* 架构海报：和下方动画卡片同样的边框圆角，内边距小一点（Poster 自己排版） */
+	.chart {
+		background: #ffffff;
+		border: 1px solid #e2e8f0;
+		border-radius: 0.75rem;
+		padding: 0.9rem 1rem 0.7rem;
+	}
 	.stage {
 		min-height: 24rem;
 		padding: 1.1rem;
@@ -567,5 +751,41 @@
 	footer {
 		position: sticky;
 		bottom: 1rem;
+	}
+	/* 取景框模式下图贴住视口顶，页面自己贴底：底部不再留大空白 */
+	main.following {
+		padding-bottom: 0.75rem;
+		overflow-anchor: none;
+	}
+	.vf {
+		display: flex;
+		flex-direction: column;
+		gap: 0.6rem;
+		min-height: 0;
+	}
+	.vf-scroll {
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+		min-height: 0;
+	}
+	/*
+	 * 取景框模式给 .vf 定了高，flex 子项默认 flex-shrink:1 会被**挤扁**到 min-height：
+	 * 外层看着"装下了"，里面的矩阵却溢出自己的盒子、和下面的内容叠在一起。
+	 * 动画区必须保持自然高度，超出的部分交给 .vf-scroll 自己滚。
+	 */
+	.vf-scroll > * {
+		flex: 0 0 auto;
+	}
+	/* 只有取景框模式才定高 + 内部滚动。类名不能叫 .fixed：Tailwind 的 .fixed 是 position:fixed */
+	.vf.capped .vf-scroll {
+		flex: 1 1 auto;
+		overflow-y: auto;
+		overflow-x: hidden;
+		scrollbar-gutter: stable;
+		padding-right: 0.35rem;
+	}
+	.vf.capped footer {
+		position: static;
 	}
 </style>

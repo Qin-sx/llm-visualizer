@@ -403,15 +403,18 @@
 		{/each}
 	{:else if rowLabels}
 		{#each rowLabels as lb, i (i)}
+			{@const hl = highlightRow === i}
 			<text
 				x={-8}
 				y={i * cellSize + cellSize / 2}
 				text-anchor="end"
 				dominant-baseline="central"
 				font-size="10"
-				fill="#64748b"
+				fill={hl ? '#b45309' : '#64748b'}
+				font-weight={hl ? 700 : undefined}
 				font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 				data-row-label="1"
+				data-row-label-hl={hl ? '1' : undefined}
 			>{lb}</text
 			>
 		{/each}

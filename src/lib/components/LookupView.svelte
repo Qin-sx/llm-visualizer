@@ -106,6 +106,7 @@
 
 		<div class="side result">
 			{@render head(view.result, true)}
+			<!-- perRow = 1：结果行左侧也标 id，与表左侧的行号一一对照（perRow > 1 走 labelParts） -->
 			<MatrixGrid
 				data={revealed}
 				{cellSize}
@@ -113,6 +114,7 @@
 				bands={view.result.bands}
 				rowLabelParts={labelParts}
 				rowLabelPartHighlight={labelHL}
+				rowLabels={perRow === 1 ? view.keys.map((k) => `#${k}`) : undefined}
 			/>
 			<div class="prog">已取出 <b>{doneRows}</b> / {rows} 行</div>
 		</div>

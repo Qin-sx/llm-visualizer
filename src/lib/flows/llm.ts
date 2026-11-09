@@ -46,23 +46,21 @@ export interface LlmFlowOptions {
 /**
  * 这条流程有哪几个阶段可以开关、默认开不开。
  *
- * 默认只开 Attention / FFN-MoE / Residual（这条流程的主体）；Embedding 与 LM Head
- * 各只有一步，想看"输入从哪来 / 输出怎么变成下一个 token"时再打开。
+ * **全部默认开**：右上角已经有一张覆盖整层的流程图（主干 + 五个放大面板），
+ * 读者一进来就该看到完整的一层；想专看某一段时再手动关掉，而不是先关一半去猜。
+ * 开关保留只是因为"关掉的阶段真的不进流程"（步骤、总览一起消失），仍然有用。
  *
  * Residual 只在 `model.residual !== 'none'` 的模型里产出步骤：R1 是普通残差两页、
- * V4 是 mHC 五页。`+page.svelte` 会按标记把开关藏掉。
+ * V4 是 mHC 五页；Engram 只在 `cfg.engram_layer_ids` 非空的层产出步骤。
+ * 没有对应步骤的模型 / 层由 `+page.svelte` 按标记把开关藏掉（显示为不可用）。
  */
 export const LLM_STAGE_TOGGLES: StageToggle[] = [
-	{ id: 'embedding-lookup', title: 'Embedding', defaultOn: false },
+	{ id: 'embedding-lookup', title: 'Embedding', defaultOn: true },
 	{ id: 'attention', title: 'Attention', defaultOn: true },
 	{ id: 'ffn-moe', title: 'FFN / MoE', defaultOn: true },
-	// Residual 默认关：它是"子层外面的骨架"（普通残差 / mHC），先把 Attention 与 MoE
-	// 两条主线看完再打开它。R1 / V4 / V4.1 都有（plain / mhc），V4.1 是 Single-Pass 变体。
-	{ id: 'residual', title: 'Residual', defaultOn: false },
-	// Engram 默认关：它是 V4.1 层 1 的"层输入流上的查表记忆"，先看完注意力主线再手动开。
-	// 只在 `cfg.engram_layer_ids` 非空的模型里显示（`+page.svelte` 按标记过滤）。
-	{ id: 'engram', title: 'Engram', defaultOn: false },
-	{ id: 'lm-head', title: 'LM Head', defaultOn: false }
+	{ id: 'residual', title: 'Residual', defaultOn: true },
+	{ id: 'engram', title: 'Engram', defaultOn: true },
+	{ id: 'lm-head', title: 'LM Head', defaultOn: true }
 ];
 
 export interface LlmFlowResult extends BuiltFlow {
@@ -273,7 +271,7 @@ function mhcSteps(
 			kind: 'sum',
 			shape: [S, D],
 			row: 1,
-			cellSize: 24,
+			cellSize: 18,
 			terms: streams.map((s, k) =>
 				streamRef(
 					s,
@@ -304,7 +302,7 @@ function mhcSteps(
 			kind: 'transform',
 			shape: [S, D],
 			row: 1,
-			cellSize: 24,
+			cellSize: 18,
 			hideInput: true,
 			op: 'RMSNorm',
 			input: { name: 'h_raw', shape: [S, D], data: mix.combined, realShape: real },
@@ -454,8 +452,8 @@ function mhcSteps(
 					kind: 'matmul',
 					shape: [S, mixN],
 					row: 1,
-					// 与右侧 mixes 的变换同 cellSize（24）——同一行的矩阵大小一致、顶边才对得齐
-					cellSize: 24,
+					// 与右侧 mixes 的变换同 cellSize（18）——同一行的矩阵大小一致、顶边才对得齐
+					cellSize: 18,
 					a: {
 						name: 'concat',
 						shape: [S, hc * D],
@@ -483,7 +481,7 @@ function mhcSteps(
 					kind: 'transform',
 					shape: [S, mixN],
 					row: 1,
-					cellSize: 24,
+					cellSize: 18,
 					hideInput: true,
 					op: '× rsqrt（整块 RMS 缩放）',
 					input: {
@@ -508,7 +506,7 @@ function mhcSteps(
 					shape: [S, hc],
 					row: 2,
 					parallel: true,
-					cellSize: 24,
+					cellSize: 18,
 					hideInput: true,
 					op: `σ + eps（前 ${hc} 列）`,
 					input: {
@@ -531,7 +529,7 @@ function mhcSteps(
 					shape: [S, hc],
 					row: 2,
 					parallel: true,
-					cellSize: 24,
+					cellSize: 18,
 					hideInput: true,
 					op: `2·σ（中 ${hc} 列）`,
 					input: {
@@ -554,7 +552,7 @@ function mhcSteps(
 					shape: [S, hc * hc],
 					row: 2,
 					parallel: true,
-					cellSize: 24,
+					cellSize: 18,
 					hideInput: true,
 					op: `Sinkhorn（后 ${hc * hc} 列 → ${hc}×${hc}）`,
 					input: {

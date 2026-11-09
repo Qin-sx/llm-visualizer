@@ -455,7 +455,7 @@ export const V4_1_FLASH_MODEL: ModelSpec = {
  * 注意力的 swish 输出门（`attn_output_gate`）、partial-RoPE（真实 0.25，演示整维旋转）。
  */
 export const QWEN3_8_CFG: ModelConfigLike & { seed: number } = {
-	seq_len: 8, // 与 V4.1 一致（GDN 要有历史可压；doc/13 §5 C1 全流程最宽 24 列，宽松）
+	seq_len: 8, // 与 V4.1 一致（GDN 要有历史可压；C1 全流程最宽 24 列，宽松）
 	vocab_size: 12,
 	causal: true,
 
