@@ -17,7 +17,17 @@
  */
 
 /** 语义色：同一种颜色在图里始终表示同一类东西（全站一致） */
-export type Tone = 'io' | 'attn' | 'ffn' | 'state' | 'white';
+export type Tone =
+	| 'io'
+	| 'attn'
+	| 'ffn'
+	| 'state'
+	| 'white'
+	| 'in'
+	| 'tensor'
+	| 'out'
+	| 'op'
+	| 'bar';
 
 /** 框的四个边——连线默认接在边的中点，用 `offset` 可以沿边平移 */
 export type Side = 't' | 'b' | 'l' | 'r';
@@ -57,6 +67,10 @@ export interface PosterGroup {
 	id: string;
 	/** 左上角的标签，如 `× T 步（循环体）` */
 	label: string;
+	/** 框顶居中的一行公式（如 `Y = GeLU(XA)`）；不传就不画 */
+	heading?: string;
+	/** 框底居中的一行注（如 `A = [A₁, A₂]`）；不传就不画 */
+	caption?: string;
 	x: number;
 	y: number;
 	w: number;

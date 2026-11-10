@@ -25,6 +25,7 @@ import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
 import { DIFFUSION_MODELS } from '../src/lib/diffusion';
 import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
 import { buildLlmPoster } from '../src/lib/arch/posters/llm';
+import { buildParallelPoster } from '../src/lib/arch/posters/parallel';
 import {
 	animationUnits,
 	progressOf,
@@ -4684,6 +4685,189 @@ console.log('\n[并行机制：时间轴与播放器]');
 			assert(cur.phase.id === ids[0], `${kind} TP=${tp}：restart 回到第一页`);
 			player.destroy();
 		}
+	}
+}
+
+console.log('\n[并行机制：总图 poster 与图↔动画联动]');
+/*
+ * 并行页的总图和模型 / 扩散页共用 `Poster.svelte`，但画法照 Megatron-LM Fig.3：
+ * 左虚框 = 列并行（X → 竖条 f → 每条 lane 各算一份），右虚框 = 行并行
+ * （部分和 → 竖条 g → 输出）。手调坐标最容易翻车的是几何（压框、连线悬空、
+ * 标题撑出框）和联动断头（picks 指向不存在的阶段 / 某阶段图上不亮），
+ * 所以两种机制 × 两档 TP 各跑一遍。
+ */
+for (const kind of ['attention', 'moe'] as const) {
+	for (const tp of TP_CHOICES) {
+		const tag = `并行图·${kind} TP=${tp}`;
+		const spec = buildParallelPoster({ kind, tp, cfg: PARALLEL_CFG });
+		const nodes = allNodes(spec);
+		const prog = buildParallelProgram(
+			kind,
+			tp,
+			PARALLEL_CFG,
+			buildAttentionTp(PARALLEL_CFG, tp),
+			buildMoeTp(PARALLEL_CFG, tp)
+		);
+		const box = (id: string) => {
+			const n = nodes.find((x) => x.id === id);
+			assert(!!n, `${tag}：有 ${id} 这个框`);
+			return n!;
+		};
+
+		// 1) 画布、id 唯一、全部在画布内
+		assert(spec.width > 0 && spec.height > 0, `${tag}：画布 ${spec.width}×${spec.height}`);
+		const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+		assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+		for (const n of nodes)
+			assert(
+				n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height,
+				`${tag}：框 ${n.id} 在画布内（${n.x},${n.y} ${n.w}×${n.h} / ${spec.width}×${spec.height}）`
+			);
+		for (const g of spec.groups)
+			assert(
+				g.x >= 0 && g.y >= 0 && g.x + g.w <= spec.width && g.y + g.h <= spec.height,
+				`${tag}：分组 ${g.id} 在画布内`
+			);
+
+		// 2) 主框两两不重叠
+		for (let i = 0; i < spec.nodes.length; i++)
+			for (let j = i + 1; j < spec.nodes.length; j++)
+				assert(!overlaps(spec.nodes[i], spec.nodes[j], 0), `${tag}：${spec.nodes[i].id} 与 ${spec.nodes[j].id} 不重叠`);
+
+		// 3) 两个虚框：列并行装"各卡在算的东西"，行并行装"部分和 + g + 输出"
+		assert(spec.groups.length === 2, `${tag}：两个虚框（实际 ${spec.groups.length}）`);
+		const [col, row] = spec.groups;
+		assert(col.id === 'col-parallel' && row.id === 'row-parallel', `${tag}：左列并行 / 右行并行`);
+		assert(col.x + col.w <= row.x, `${tag}：列并行在左，行并行在右`);
+		const inside = (n: { x: number; y: number; w: number; h: number }, g: typeof col) =>
+			n.x >= g.x && n.x + n.w <= g.x + g.w && n.y >= g.y && n.y + n.h <= g.y + g.h;
+		const laneCards = nodes.filter((n) => /^r\d+-\d+$/.test(n.id));
+		const partCards = nodes.filter((n) => /^b\d+$/.test(n.id));
+		assert(laneCards.length > 0 && partCards.length === tp, `${tag}：每条 lane 都有部分和卡`);
+		assert(laneCards.every((n) => inside(n, col)), `${tag}：各卡的框都在"列并行"虚框里`);
+		assert(partCards.every((n) => inside(n, row)), `${tag}：部分和框都在"行并行"虚框里`);
+		assert(inside(box('f'), col) && inside(box('x'), col), `${tag}：X 与竖条 f 在列并行框内`);
+		assert(inside(box('g'), row) && inside(box('out'), row), `${tag}：竖条 g 与输出在行并行框内`);
+
+		// 4) TP 条 lane，每条 lane 一行、从左到右排开
+		const rowIds = [...new Set(laneCards.map((n) => Number(n.id.slice(1).split('-')[0])))].sort((a, b) => a - b);
+		assert(rowIds.length === tp, `${tag}：lane 数 = TP 度（实际 ${rowIds.length}）`);
+		for (const r of rowIds) {
+			const cards = laneCards.filter((n) => n.id.startsWith(`r${r}-`)).sort((a, b) => a.x - b.x);
+			const least = kind === 'moe' ? 4 : 8;
+			assert(cards.length >= least, `${tag}：lane ${r} 上至少 ${least} 个框（实际 ${cards.length}）`);
+			// lane 是"一段竖着排的小框"（Q/K/V 叠三行 + ⊗ → Softmax → ⊗），
+			// 所以只要求整体从左到右铺开、彼此不压，不要求同一 y
+			assert(
+				cards.every((n, i) => i === 0 || n.x >= cards[i - 1].x),
+				`${tag}：lane ${r} 的框从左到右排开`
+			);
+			for (let i = 0; i < cards.length; i++)
+				for (let j = i + 1; j < cards.length; j++)
+					assert(!overlaps(cards[i], cards[j], 0), `${tag}：lane ${r} 的 ${cards[i].id} / ${cards[j].id} 不重叠`);
+			assert(partCards.some((n) => n.id === `b${r}`), `${tag}：lane ${r} 有对应的部分和卡`);
+		}
+
+		// 5) 竖条 f / g 横跨所有 lane：切一次喂给每张卡，合并一次收齐所有部分和
+		const f = box('f');
+		const g = box('g');
+		const out = box('out');
+		const firstCardX = Math.min(...laneCards.map((n) => n.x));
+		const laneTop = Math.min(...laneCards.map((n) => n.y));
+		const laneBottom = Math.max(...laneCards.map((n) => n.y + n.h));
+		const partRight = Math.max(...partCards.map((n) => n.x + n.w));
+		assert(box('x').x + box('x').w < f.x && f.x + f.w < firstCardX, `${tag}：X → 竖条 f → 各卡 从左到右排开`);
+		assert(f.y <= laneTop && f.y + f.h >= laneBottom, `${tag}：竖条 f 横跨所有 lane`);
+		assert(partRight < g.x && g.x + g.w < out.x, `${tag}：部分和 → 竖条 g → 输出 从左到右排开`);
+		assert(g.y <= laneTop && g.y + g.h >= laneBottom, `${tag}：竖条 g 横跨所有 lane（一次 all-reduce）`);
+
+		// 6) 连线：端点落在框边、折点不穿框（悬空线是最难发现的手调错误）
+		const byId = nodeIndex(spec);
+		const onEdge = (pt: [number, number]) => {
+			const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+			return nodes.some((r) => {
+				const [x, y] = pt;
+				const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+				const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+				return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+			});
+		};
+		for (const [i, e] of spec.edges.entries()) {
+			const pts = edgePoints(e, byId);
+			const name = e.from && e.to ? `${e.from}→${e.to}` : `#${i}`;
+			assert(pts.length >= 2, `${tag}：连线 ${name} 至少 2 个点`);
+			assert(onEdge(pts[0]), `${tag}：连线 ${name} 起点接在框边（${pts[0].join(',')}）`);
+			assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${name} 终点接在框边（${pts[pts.length - 1].join(',')}）`);
+			for (const pt of pts.slice(1, -1)) {
+				const hit = nodes.find(
+					(r) => pt[0] > r.x + 1 && pt[0] < r.x + r.w - 1 && pt[1] > r.y + 1 && pt[1] < r.y + r.h - 1
+				);
+				assert(!hit, `${tag}：连线 ${name} 的折点 ${pt.join(',')} 不落在 ${hit?.id} 里`);
+			}
+		}
+
+		// 7) 标题放得下（卡片字号更小，按自己的 fontSize 估）
+		const tooWide = nodes
+			.filter((n) => textWidth(n.title, n.fontSize ?? 15.5) > n.w - 16)
+			.map((n) => n.id);
+		assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.join(', ') + '）' : ''}`);
+
+		// 8) picks 必须指向真实阶段，且每个阶段都有框能点亮（漏一个，播到那里图就不动）
+		const phaseIds = new Set(prog.phases.map((p) => p.id));
+		for (const n of nodes)
+			for (const id of n.picks ?? []) assert(phaseIds.has(id), `${tag}：框 ${n.id} 的 picks「${id}」是真实阶段`);
+		const covered = new Set(nodes.flatMap((n) => n.picks ?? []));
+		const missing = prog.phases.filter((p) => !covered.has(p.id)).map((p) => p.id);
+		assert(missing.length === 0, `${tag}：每个阶段都有框能点亮（缺：${missing.join(', ')}）`);
+
+		// 9) 同一阶段在每条 lane 上亮**同样多**的框 = "各卡在做同一件事"
+		// （MoE 的激活阶段同时点亮 SiLU 和它吐出的 H_r，所以不写死"恰好一个"）
+		const lanePhases = laneCards.filter((n) => n.id.startsWith('r0-')).flatMap((n) => n.picks ?? []);
+		for (const pid of new Set(lanePhases)) {
+			const per = rowIds.map((r) => laneCards.filter((n) => n.id.startsWith(`r${r}-`) && n.picks?.includes(pid)).length);
+			assert(
+				per.every((c) => c === per[0]) && per[0] >= 1,
+				`${tag}：阶段 ${pid} 在每条 lane 上亮同样多的框（${per.join('/')}）`
+			);
+		}
+
+		// 9.5) 带下标的框必须写自己那张卡的下标：TP>1 时两条 lane 不能都写 ₀
+		// （曾经踩过：两条 lane 都渲染成 rank 0 的 [0]，图看起来"两张卡算的是同一份"）
+		const SUBS = ['₀', '₁', '₂', '₃'];
+		if (tp > 1) {
+			for (const n of laneCards) {
+				const r = Number(n.id.slice(1).split('-')[0]);
+				const mine = SUBS[r];
+				const others = SUBS.filter((sv, i) => i !== r);
+				if (SUBS.some((sv) => n.title.includes(sv))) {
+					assert(n.title.includes(mine), `${tag}：${n.id} 标题用本卡下标 ${mine}（${n.title}）`);
+					assert(
+						others.every((sv) => !n.title.includes(sv)),
+						`${tag}：${n.id} 标题不含别的卡的下标（${n.title}）`
+					);
+				}
+				const m = n.sub?.match(/\[(\d)\]/);
+				if (m) assert(Number(m[1]) === r, `${tag}：${n.id} 的下标参数是本卡 ${r}（${n.sub}）`);
+			}
+			for (const n of partCards) {
+				const r = Number(n.id.slice(1));
+				assert(n.title.includes(SUBS[r]), `${tag}：${n.id} 部分和框用本卡下标（${n.title}）`);
+			}
+		}
+
+		// 10) 部分和阶段每条 lane 也正好一个：行并行里"每卡各算一份"
+		for (const pid of new Set(partCards.flatMap((n) => n.picks ?? []))) {
+			const per = partCards.filter((n) => n.picks?.includes(pid)).length;
+			assert(per === tp, `${tag}：部分和阶段 ${pid} 每条 lane 一个框（${per}/${tp}）`);
+		}
+
+		// 11) g 就是 all-reduce：它亮的那一步必须是通信阶段
+		const arId = kind === 'moe' ? 'moe-all-reduce' : 'all-reduce';
+		assert(g.picks?.includes(arId), `${tag}：竖条 g 对应 ${arId}`);
+		assert(
+			(kind === 'moe' ? 'moe-combine' : 'all-reduce') === out.picks?.[0],
+			`${tag}：输出框对应流程最后一步`
+		);
 	}
 }
 
