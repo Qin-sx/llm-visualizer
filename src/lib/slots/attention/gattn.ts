@@ -10,7 +10,13 @@
  * 真实还带 swish 输出门（`attn_output_gate`），演示用 MHA 式直投影、标注真实。
  */
 import { matmul, mergeHeads, randMat, rope, softmaxRow, splitHeads, transpose, type Mat } from '$lib/core/mat';
-import type { LayerCtx, SemanticsSpec } from '$lib/core/types';
+import type {
+	DataflowEdge,
+	DataflowNode,
+	DataflowSpec,
+	LayerCtx,
+	SemanticsSpec
+} from '$lib/core/types';
 import { REAL_QWEN3_8 } from '$lib/model/config';
 
 export interface GattnWeights {
@@ -49,11 +55,19 @@ export interface GattnTrace {
 
 const NEG_INF = Number.NEGATIVE_INFINITY;
 
+/** 取这张数据流图、把本步正在算的节点标出来（各步共用同一张图，只换高亮） */
+function flow(active: string[], hint?: string): DataflowSpec {
+	return { nodes: GATTN_DIAGRAM_NODES, edges: GATTN_DIAGRAM_EDGES, active, hint: hint ?? GATTN_HINT };
+}
+
+const GATTN_HINT =
+	'X 在左边；Q 头多、K/V 头少（GQA：每 H/kvH 个 Q 头共用同一份 K/V），Q·Kᵀ 得到分数矩阵 S，掩码 + 逐行 softmax 得到 P，乘 V 得到每头的 O_h，拼接后过 W_O。';
+
 export const gattn: SemanticsSpec<GattnTrace> = {
 	id: 'gattn',
 	slot: 'attention',
 	name: 'Gated Attention (GAttn)',
-	desc: 'GQA 全局注意力：Q 头多、KV 头少，多个 Q 头共用同一份 K/V；对全部历史精确检索。GDN 1+ 里每 4 层的那个"1"。',
+	desc: 'GQA 全局注意力：Q 头多、KV 头少，多个 Q 头共用同一份 K/V；对全部历史精确检索。GDN 1+ 里每 4 层的那个"1"。演示省略两处真实细节（否则会算错读者对结构的第一印象）：① partial RoPE——真实只旋转 Q/K 末尾 25% 的维度，这里整条旋转；② 输出 swish 门控——真实是 (σ(XW_g)⊙O)W_o，演示直投影（见最后一步说明）。',
 	formula: '\\mathrm{Attn}(Q,K,V)=\\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d_h}}+M\\right)V',
 	defaultDepth: 'L2',
 	maxDepth: 'L2',
@@ -88,9 +102,11 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 		const probs: number[][][] = [];
 		const headOut: number[][][] = [];
 
-		// GQA：所有 Q 头共用同一个 KV 头（演示 kvH=1，K/V 只有一份）
+		// GQA：连续的 H/kvH 个 Q 头共用同一个 KV 头（真实 24 : 4 → 每 6 个 Q 头一组；
+		// 演示 kvH=1，所以每个 Q 头都落到第 0 个 KV 头上）
+		const kvOf = (h: number) => Math.min(kvH - 1, Math.floor(h / (H / kvH)));
 		for (let h = 0; h < H; h++) {
-			const raw = matmul(q[h], transpose(k[0])).map((row) => row.map((z) => z * scale));
+			const raw = matmul(q[h], transpose(k[kvOf(h)])).map((row) => row.map((z) => z * scale));
 			const masked = causal
 				? raw.map((row, i) => row.map((val, j) => (j <= i ? val : NEG_INF)))
 				: raw;
@@ -98,7 +114,7 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			scores.push(raw);
 			maskedScores.push(masked);
 			probs.push(p);
-			headOut.push(matmul(p, v[0]));
+			headOut.push(matmul(p, v[kvOf(h)]));
 		}
 
 		const concat = mergeHeads(headOut, dh);
@@ -145,8 +161,9 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			// ── 1. Q 投影 + RoPE ───────────────────────────
 			{
 				id: 'gattn-q',
+				diagram: flow(['x', 'q']),
 				kind: 'PROJECT',
-				label: `Q 投影：X·W_q → Q（${H} 头 × ${dh} 维 = ${D}），再做 RoPE。真实 Q 总数 24×256=6144 > hidden 5120（注意力加宽），演示缩成 Q 总数 = d_model`,
+				label: `Q 投影：X·W_q → Q（${H} 头 × ${dh} 维 = ${D}），再做 RoPE。真实 Q 总数 24×256=6144 > hidden 5120（注意力加宽），演示缩成 Q 总数 = d_model；另外真实只对末尾 25% 的维度做 RoPE（partial RoPE），演示整条旋转`,
 				formula: 'Q=\\mathrm{RoPE}(XW_q)',
 				tensors: [
 					{
@@ -198,6 +215,7 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			// ── 2. KV 投影（GQA：1 个 KV 头） ──────────────
 			{
 				id: 'gattn-kv',
+				diagram: flow(['x', 'k', 'v']),
 				kind: 'PROJECT',
 				label: `K / V 投影（并行）：KV 只有 **${ctx.cfg.num_key_value_heads ?? H} 个头**——${H} 个 Q 头共用这一份。这是 GQA 的全部意义：KV 缓存只有 Q 头数的 1/${H / (ctx.cfg.num_key_value_heads ?? H)}`,
 				formula: 'K=\\mathrm{RoPE}(XW_k),\\quad V=XW_v',
@@ -282,6 +300,7 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			// ── 3. 打分 ───────────────────────────────────
 			{
 				id: 'gattn-score',
+				diagram: flow(['q', 'k', 'S']),
 				kind: 'MATMUL',
 				label: `打分：每个 Q 头和**同一份 K** 做 Q·Kᵀ/√${dh}。因为 KV 头只有一个，${H} 个头的打分矩阵全都对着同一份 K`,
 				formula: 'S_h=\\frac{Q_h K_0^{\\top}}{\\sqrt{d_h}}',
@@ -328,6 +347,7 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			// ── 4. 掩码 → softmax → P·V ───────────────────
 			{
 				id: 'gattn-mask-av',
+				diagram: flow(['S', 'P', 'v', 'Oh']),
 				kind: 'MASK',
 				label: `掩码 → softmax → 用权重对 V 加权求和：先把 j > i 的分数置为 ∅，再逐行归一化成权重 P，最后 P·V 得到本头输出（V 也是唯一的 KV 头那份）`,
 				formula:
@@ -378,6 +398,7 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 			// ── 5. 拼接 → 输出投影 ───────────────────────
 			{
 				id: 'gattn-out',
+				diagram: flow(['Oh', 'u']),
 				kind: 'CONCAT',
 				label: `${H} 个头各自算出 ${dh} 维输出，横向拼接成 ${D} 维，再过一次输出投影得到本层输出（真实输出带 swish 门控，演示直投影）`,
 				formula:
@@ -425,3 +446,26 @@ export const gattn: SemanticsSpec<GattnTrace> = {
 		];
 	}
 };
+
+export const GATTN_DIAGRAM_NODES: DataflowNode[] = [
+	{ id: 'x', label: 'X', sub: '[S × d] 输入', col: 0, row: 1, tone: 'input' },
+	{ id: 'q', label: 'Q', sub: 'H 头 · 每头 d_h', col: 2, row: 0, tone: 'head' },
+	{ id: 'k', label: 'K', sub: 'kvH 头（共享）', col: 2, row: 2, tone: 'head' },
+	{ id: 'v', label: 'V', sub: 'kvH 头（共享）', col: 2, row: 4, tone: 'head' },
+	{ id: 'S', label: 'S', sub: 'Q·Kᵀ/√d_h', col: 3, row: 0, tone: 'result' },
+	{ id: 'P', label: 'P', sub: '掩码 + softmax', col: 4, row: 0, tone: 'result' },
+	{ id: 'Oh', label: 'O_h', sub: 'P·V', col: 4, row: 2, tone: 'result' },
+	{ id: 'u', label: 'u', sub: 'Concat → W_O', col: 5, row: 2, tone: 'result' }
+];
+
+export const GATTN_DIAGRAM_EDGES: DataflowEdge[] = [
+	{ from: 'x', to: 'q', label: 'W_q' },
+	{ from: 'x', to: 'k', label: 'W_k' },
+	{ from: 'x', to: 'v', label: 'W_v', routeOffset: 34 },
+	{ from: 'q', to: 'S' },
+	{ from: 'k', to: 'S', routeOffset: 20, label: 'GQA 共享' },
+	{ from: 'S', to: 'P' },
+	{ from: 'P', to: 'Oh', label: '× V' },
+	{ from: 'v', to: 'Oh', label: 'V_h', routeOffset: 30 },
+	{ from: 'Oh', to: 'u', label: 'W_O' }
+];

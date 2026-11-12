@@ -20,7 +20,23 @@ import {
 } from '../src/lib/kernels/program';
 import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin } from '../src/lib/core/registry';
 import { matRefsOf } from '../src/lib/core/overview';
-import { CONFIG, MODELS, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
+import {
+	CONFIG,
+	MODELS,
+	GLM_CFG,
+	GLM_FLASH_MODEL,
+	REAL_GLM,
+	REAL_R1,
+	REAL_QWEN3_8,
+	REAL_V4_1,
+	REAL_V4_FLASH,
+	QWEN3_8_MODEL,
+	R1_MODEL,
+	V4_1_FLASH_MODEL,
+	V4_FLASH_MODEL,
+	attnIdFor,
+	pluginsOf
+} from '../src/lib/model/config';
 import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
 import { DIFFUSION_MODELS } from '../src/lib/diffusion';
 import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
@@ -55,6 +71,8 @@ import type { MlaAbsorbTrace } from '../src/lib/slots/attention/absorb';
 import type { HybridTrace } from '../src/lib/slots/attention/hybrid';
 import type { GdnTrace, GdnWeights } from '../src/lib/slots/attention/gdn';
 import type { GattnTrace, GattnWeights } from '../src/lib/slots/attention/gattn';
+import type { GlmDsaTrace, GlmDsaWeights } from '../src/lib/slots/attention/glm-dsa';
+import type { KdaTrace, KdaWeights } from '../src/lib/slots/attention/kda';
 import type { Step, MatRef } from '../src/lib/core/types';
 import type { MoeTrace, MoeWeights } from '../src/lib/slots/ffn-moe/deepseek-moe';
 import { PARALLEL_CFG, TP_CHOICES, headsPerRank, moeInterPerRank } from '../src/lib/parallel/config';
@@ -182,11 +200,15 @@ function assertCellSizes(steps: Step[], label: string) {
 	for (const step of steps) {
 		for (const t of step.tensors) {
 			if (t.kind === 'matmul') {
-				// 与 `MatmulView` 同一份判定：按 A/B/C 的**总列数**取预算（三块是左右排着的）
-				const size = matmulCellSize(
-					(t.a.shape[1] ?? 1) + (t.b.shape[1] ?? 1) + (t.out.shape[1] ?? 1),
-					t.row !== undefined
-				);
+				// 与 `MatmulView` 同一份判定：按 A/B/C 的**总列数**取预算（三块是左右排着的）。
+				// 视图上显式写了 `cellSize` 就以它为准——否则"公式算出来够大"会掩盖
+				// "数据里硬写了 18px、整页没有数字"这种情况。
+				const size =
+					t.cellSize ??
+					matmulCellSize(
+						(t.a.shape[1] ?? 1) + (t.b.shape[1] ?? 1) + (t.out.shape[1] ?? 1),
+						t.row !== undefined
+					);
 				if (size < tightest) {
 					tightest = size;
 					tightestDesc = `${t.a.shape.join('×')} @ ${t.b.shape.join('×')} = ${t.out.shape.join('×')}`;
@@ -194,7 +216,7 @@ function assertCellSizes(steps: Step[], label: string) {
 			} else if (t.kind === 'transform') {
 				// 变换视图的格子尺寸也是"渲染与校验共用一份"（链尾多一段时会按列数缩小）
 				const cols = t.input.data?.[0]?.length ?? 1;
-				const size = transformCellSize(cols, t.row !== undefined, !!t.tail);
+				const size = t.cellSize ?? transformCellSize(cols, t.row !== undefined, !!t.tail);
 				if (size < tightest) {
 					tightest = size;
 					tightestDesc = `${step.id}/${t.name}（变换 ${t.input.shape.join('×')}）`;
@@ -529,7 +551,11 @@ if (lookup?.kind === 'lookup') {
 }
 
 console.log('\n[LM Head]');
-const headStep = demo.steps[headSeg!.from];
+// LM Head 段有两步（最终归一化 → 词表投影），取带矩阵乘的那一步
+const headStep = demo.steps
+	.slice(headSeg!.from, headSeg!.to + 1)
+	.find((s) => s.tensors.some((t) => t.kind === 'matmul'))!;
+assert(!!headStep, 'LM Head 段里有一步是矩阵乘（词表投影）');
 const headMm = headStep.tensors.find((t) => t.kind === 'matmul');
 assert(!!headMm, 'LM Head 用矩阵乘视图');
 if (headMm?.kind === 'matmul') {
@@ -1290,7 +1316,9 @@ console.log('\n[播放器单步]');
 		['V4.1-C1-I', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 6 })],
 		['V4.1-C1-Ru', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 7 })],
 		['Qwen3.8-GDN', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 0 })],
-		['Qwen3.8-GAttn', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 3 })]
+		['Qwen3.8-GAttn', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 3 })],
+		['GLM-KDA', buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer: 0 })],
+		['GLM-DSA', buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer: 3 })]
 	];
 	for (const [label, d] of walkFlows) {
 		const zero = d.steps.filter((s) => stepDurationMs(s) <= 0).map((s) => s.id);
@@ -1400,12 +1428,14 @@ console.log('\n[并行动画：每格耗时一致]');
 			)
 		);
 		assert(ok, `${id}：进度按工作量反比缩放 → 每格耗时一致`);
-		const half = units[0].map((t) => progressOf(t, units, 0.5));
+		// 小的那个恰好在 r = works[small]/maxWork 时填满，大的那时还没完——按实际工作量算。
 		const small = works.indexOf(Math.min(...works));
+		const rDone = works[small] / maxWork;
+		const atDone = units[0].map((t) => progressOf(t, units, rDone));
 		assert(
-			half[small] === 1 && half.some((p, i) => i !== small && p < 1),
-			`${id}：工作量小的先做完（一半进度时 ${works[small]} 格的那个已 100%，另一个才 ${Math.round(
-				half[works.findIndex((w) => w === maxWork)] * 100
+			atDone[small] === 1 && atDone.some((p, i) => i !== small && p < 1),
+			`${id}：工作量小的先做完（进度到 ${Math.round(rDone * 100)}% 时 ${works[small]} 格的那个已 100%，另一个才 ${Math.round(
+				atDone[works.findIndex((w) => w === maxWork)] * 100
 			)}%）`
 		);
 	}
@@ -2020,8 +2050,8 @@ console.log('\n[MLA 的「矩阵吸收合并」执行方式]');
 	);
 	assert(
 		ad.nodes.filter((n) => n.tone === 'absorbed').map((n) => n.id).sort().join(',') ===
-			'kh,q,vh,wbaro,wbaruq',
-		'被改动的环节标成青色：q̄（原 q）、两个折出来的权重、换了来源的 K_h / V_h'
+			'kh,q,qh,vh,wbaro,wbaruq',
+		'被改动的环节标成青色：q̄（原 q）、两个折出来的权重、换了来源的 Q_h / K_h / V_h'
 	);
 	assert(
 		ad.nodes.find((n) => n.id === 'q')!.label === 'q̄',
@@ -4288,8 +4318,8 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 		gdnDemo.steps
 			.filter((s) => s.id.startsWith('gdn-'))
 			.map((s) => s.id)
-			.join(',') === 'gdn-qk,gdn-v,gdn-gates,gdn-pred,gdn-err,gdn-update,gdn-read',
-		'GDN 7 步：qk / v / gates / pred / err / update / read（pred / err / update 三页各是 8 轮循环，token-3 在第 3 轮自然出现）'
+			.join(',') === 'gdn-qkv,gdn-conv,gdn-gates,gdn-pred,gdn-err,gdn-update,gdn-read',
+		'GDN 7 步：qkv / conv / gates / pred / err / update / read（pred / err / update 三页各是 8 轮循环，token-3 在第 3 轮自然出现）'
 	);
 	assert(
 		gattnDemo.steps
@@ -4301,11 +4331,17 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 
 	// ── phase 分组：同行两条链，链间同步、链内先后 ──
 	{
-		const qkStep = gdnDemo.steps.find((s) => s.id === 'gdn-qk');
+		const qkStep = gdnDemo.steps.find((s) => s.id === 'gdn-qkv');
 		const units = qkStep ? animationUnits(qkStep) : [];
 		assert(
-			units.length === 2 && units[0].length === 2 && units[1].length === 2,
-			`gdn-qk：2 个动画单元（投影对 ${units[0]?.length ?? 0} 个先算、RoPE 对 ${units[1]?.length ?? 0} 个后算）——q 与 q_rope 横排相邻、动画链间同步`
+			units.length === 1 && units[0].length === 3,
+			`gdn-qkv：1 个动画单元、3 个视图（Q / K / V 三路投影并行，没有 RoPE）——实测 ${units.length} 单元 / ${units[0]?.length ?? 0} 视图`
+		);
+		const convStep = gdnDemo.steps.find((s) => s.id === 'gdn-conv');
+		const convUnits = convStep ? animationUnits(convStep) : [];
+		assert(
+			convUnits.length === 1 && convUnits[0].length === 4,
+			`gdn-conv：1 个动画单元、4 个视图（滑窗矩阵 + q/k/v 三个竖式共用 \`unit: 'conv'\`）——实测 ${convUnits.length} 单元 / ${convUnits[0]?.length ?? 0} 视图`
 		);
 	}
 	{
@@ -4501,6 +4537,206 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 		(kvProj as GattnWeights).W_k.length === cfg.d_model &&
 			(kvProj as GattnWeights).W_k[0].length === (cfg.num_key_value_heads ?? cfg.num_heads) * cfg.head_dim,
 		`W_k = [${cfg.d_model} × KV 维]（真实 [5120 × 1024]）——KV 只有 Q 总数的 1/${cfg.num_heads / (cfg.num_key_value_heads ?? 1)}`
+	);
+}
+
+console.log('\n[GLM-5.3-Flash：KDA 3 : DSA 1 混合注意力]');
+{
+	// 45 层 = "KDA ×3 → DSA ×1" 交替：真实 34 层 KDA + 11 层 DSA（DSA 在 3/7/11/…/43），
+	// 演示缩成 4 层 = 一个周期，正好是"线性层记、稀疏层查"的最小可见单元。
+	const gm = (layer: number) =>
+		buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer });
+	const cfg = GLM_CFG;
+	const S = cfg.seq_len;
+	const qk = cfg.kda_heads! * cfg.kda_head_dim!;
+	const vd = cfg.kda_v_head_dim!;
+	const bound = cfg.kda_gate_lower_bound!;
+
+	console.log('    结构：');
+	assert(
+		GLM_FLASH_MODEL.attnByLayer.join(',') === 'kda,kda,kda,glm-dsa',
+		'layer_types → 逐层 KDA / KDA / KDA / DSA（一个周期；真实 11 × (3×linear → 1×deepseek_sparse) + 1）'
+	);
+	assert(
+		REAL_GLM.kda_layers + REAL_GLM.dsa_layers === REAL_GLM.num_layers &&
+			REAL_GLM.dsa_layers === 11 &&
+			REAL_GLM.num_layers === 45,
+		`真实 45 层 = ${REAL_GLM.kda_layers} KDA + ${REAL_GLM.dsa_layers} DSA（严格 3:1）`
+	);
+	assert(
+		GLM_FLASH_MODEL.attnChoices.length === 0,
+		'GLM 的注意力逐层固定、不给用户选（混合比例是训练出来的，不能改）'
+	);
+	assert(
+		GLM_FLASH_MODEL.ffnByLayer.join(',') === 'dense-ffn,dense-ffn,dense-ffn,deepseek-moe',
+		'真实 first_k_dense_replace: 3 → 前 3 层 dense FFN，第 4 层起 MoE（演示第 4 层就是 MoE）'
+	);
+	assert(
+		GLM_FLASH_MODEL.residual === 'mhc' && cfg.hc_mult === 2 && REAL_GLM.hc_mult === 4,
+		'mHC 残差（真实 hc_mult 4，演示 2 条流）'
+	);
+	assert(
+		GLM_FLASH_MODEL.layerTones?.join(',') === 'blue,blue,blue,purple' &&
+			GLM_FLASH_MODEL.layerTones.length === cfg.num_layers,
+		'层 chip 色调 = KDA 蓝 ×3 / DSA 紫 ×1'
+	);
+	assert(
+		!pluginsOf(R1_MODEL).includes('kda') &&
+			!pluginsOf(R1_MODEL).includes('glm-dsa') &&
+			!pluginsOf(V4_FLASH_MODEL).includes('glm-dsa') &&
+			!pluginsOf(QWEN3_8_MODEL).includes('kda'),
+		'kda / glm-dsa 只给 GLM 分配权重，旧模型连权重都不初始化'
+	);
+
+	const kdaDemo = gm(0);
+	const dsaDemo = gm(3);
+	assert(
+		kdaDemo.trace.layers.map((l) => l.attnId).join(',') === 'kda,kda,kda,glm-dsa',
+		`一次前向里四层各用各的注意力插件（${kdaDemo.trace.layers.map((l) => l.attnId).join(' / ')}）`
+	);
+
+	// ── KDA：线性注意力（无 KV 缓存）───────────────
+	console.log('    KDA（线性）：');
+	assert(
+		kdaDemo.steps
+			.filter((s) => s.id.startsWith('kda-'))
+			.map((s) => s.id)
+			.join(',') ===
+			'kda-qkv,kda-conv,kda-gates,kda-pred,kda-err,kda-update,kda-read',
+		'KDA 的 7 步：Q/K/V 投影 / 短卷积 / 逐通道门控 / 预测 / 误差 / 写回 / 读出'
+	);
+	assert(
+		!kdaDemo.steps.some((s) => s.id.includes('cache')),
+		'KDA 层没有任何 KV cache 步骤——历史全在状态 S 里'
+	);
+
+	const kt = kdaDemo.trace.layers[0].attention as KdaTrace;
+	const kw = initWeights(GLM_FLASH_MODEL).slots['kda'][0] as KdaWeights;
+
+	assert(
+		kw.w_conv.length === cfg.kda_short_conv_kernel_size && kw.w_conv.length === 4,
+		`短卷积 kernel = ${kw.w_conv.length}（真实 short_conv_kernel_size 4）`
+	);
+	assert(
+		kt.convTaps.join(',') === Array.from({ length: S }, (_, t) => Math.min(t, 3)).join(','),
+		`短卷积是因果的：第 t 行只叠 ${kt.convTaps.join('/')} 个历史 tap（最多 4 个 token）`
+	);
+
+	// 门控：α 逐通道（每行 qk 个系数，互不相同）+ 上下界
+	assert(
+		kt.alpha.every((row) => row.length === qk) &&
+			kt.alpha.some((row) => new Set(row.map((v) => v.toFixed(9))).size > 1),
+		`α 是**逐通道**向量（每 token ${qk} 个系数，作用在 S 的每一行）——不是 GDN 那种每头一个标量`
+	);
+	assert(
+		kt.decayG.flat().every((g) => g <= 0) && kt.alpha.flat().every((a) => a > 0 && a <= 1 + 1e-12),
+		'g ≤ 0 → α = exp(g) ∈ (0, 1]：遗忘门只会衰减，不会放大旧状态'
+	);
+	assert(
+		kt.alpha.flat().every((a) => a >= Math.exp(bound) - 1e-12),
+		`α ≥ e^${bound} ≈ ${Math.exp(bound).toFixed(4)}：gate_lower_bound 保证每步至少保留 ${(Math.exp(bound) * 100).toFixed(2)}% 的旧信息`
+	);
+	assert(
+		kt.decayGClipped.flat().every((g) => g >= bound - 1e-12),
+		`衰减对数被夹在 ${bound}：clamp(g, ${bound}) 之后没有任何格子低于下限`
+	);
+
+	// 状态：尺寸与序列长度无关
+	assert(
+		kt.states.length === S + 1 &&
+			kt.states.every((m) => m.length === qk && m[0].length === vd) &&
+			kt.states[0].flat().every((v) => v === 0),
+		`状态 ${S + 1} 帧、每帧 [${qk} × ${vd}]、初始全 0——缓存大小与序列长度无关（真实 64 头 × [128 × 128]）`
+	);
+
+	// delta rule 三段：衰减 → 预测误差 → 写回
+	assert(
+		kt.preScaled.every((m, t) =>
+			m.every((row, i) => row.every((v, j) => Math.abs(v - kt.alpha[t][i] * kt.states[t][i][j]) < 1e-12))
+		),
+		'S̃ = diag(α_t)·S_{t−1}：逐行乘本通道的 α（不是整矩阵乘一个标量）'
+	);
+	assert(
+		kt.errs.every((m, t) =>
+			m[0].every((v, j) => Math.abs(v - (kt.vc[t][j] - kt.preds[t][0][j])) < 1e-9)
+		),
+		'e_t = v_t − S̃ᵀk_t：误差逐元素相减'
+	);
+	assert(
+		kt.states.slice(1).every((st, t) =>
+			st.every((row, i) =>
+				row.every((v, j) => Math.abs(v - (kt.preScaled[t][i][j] + kt.beta[t] * kt.deltas[t][i][j])) < 1e-12)
+			)
+		),
+		'S_t = S̃ + β_t·(k_t⊗e_t)：delta rule 写回与 trace 一致'
+	);
+	assert(
+		kt.out.flat().every(Number.isFinite) &&
+			kt.reads.every((m) => m[0].every(Number.isFinite)) &&
+			kt.beta.every((b) => b > 0 && b < 1),
+		'输出 / 读出全有限，β ∈ (0,1)'
+	);
+
+	// ── DSA：稀疏全局注意力（有 KV 缓存）────────────
+	console.log('    DSA（稀疏全局）：');
+	assert(
+		dsaDemo.steps
+			.filter((s) => s.id.startsWith('dsa-'))
+			.map((s) => s.id)
+			.join(',') === 'dsa-q,dsa-kv,dsa-index-q,dsa-index-score,dsa-attn,dsa-out,dsa-cache',
+		'DSA 的 7 步：Q 低秩 / KV 低秩 / 索引器 Q / 索引器 top-k / 稀疏注意力 / 输出 / 缓存'
+	);
+	assert(
+		dsaDemo.steps.some((s) => s.id === 'dsa-cache'),
+		'DSA 层有 KV cache（与 KDA 层的分界线：3:1 里那"1"才存历史）'
+	);
+
+	const dt = dsaDemo.trace.layers[3].attention as GlmDsaTrace;
+	const dw = initWeights(GLM_FLASH_MODEL).slots['glm-dsa'][3] as GlmDsaWeights;
+	assert(
+		dw.Wuq[0].length === cfg.num_heads! * cfg.qk_nope_head_dim! &&
+			dw.Wa[0].length === cfg.kv_lora_rank,
+		`Q 上投影到 ${cfg.num_heads} 头 × ${cfg.qk_nope_head_dim} 维；KV 只压到 ${cfg.kv_lora_rank} 维潜向量`
+	);
+	assert(
+		cfg.qk_rope_head_dim === 0,
+		'NoPE：这一层没有 RoPE（真实 qk_rope_head_dim 0 / mla_use_nope true）——位置信息由前面 KDA 层的短卷积携带'
+	);
+
+	assert(
+		dt.scores.length === cfg.num_heads &&
+			dt.scores.every((s) => s.length === S && s[0].length === S),
+		`主注意力仍然算满 [${S} × ${S}] 分数矩阵（稀疏的是"用哪些格子"）`
+	);
+	assert(
+		dt.keptPerRow.every((n, i) => n === dt.topkMask[i].reduce((s, v) => s + v, 0)) &&
+			dt.keptPerRow.every((n) => n <= Math.max(2, cfg.index_topk!)),
+		`每行保留数 ≤ max(近邻 2, top-k ${cfg.index_topk})：${dt.keptPerRow.join(' / ')}（真实 index_topk 2048）`
+	);
+	assert(
+		dt.topkMask.every((row, i) => row.every((v, j) => (j > i ? v === 0 : true))),
+		'top-k 只在因果可见范围内挑（j ≤ i），不会把未来 token 选进来'
+	);
+	assert(
+		dt.keptPerRow.every((n, i) => n >= Math.min(i + 1, Math.min(2, S))),
+		'每一行至少保留最近的 2 个（index_kpool_always_select_tail：局部近邻永远有票）'
+	);
+	assert(
+		dt.probs.every((perHead) =>
+			perHead.every((row, i) => {
+				const s = row.reduce((a, b) => a + b, 0);
+				return dt.keptPerRow[i] === 0 ? true : Math.abs(s - 1) < 1e-9;
+			})
+		),
+		'softmax 只在被选中的格子上归一：每行概率和 = 1（未被选的格子概率恰好 0）'
+	);
+	assert(
+		dt.probs.every((perHead) => perHead.every((row, i) => row.every((p, j) => (1 - dt.mask[i][j]) * p === 0))),
+		'掩码外的格子概率严格为 0——DSA 是把 softmax 的输入压成稀疏，而不是事后截断'
+	);
+	assert(
+		dt.out.flat().every(Number.isFinite) && dt.idxLogits.flat().every(Number.isFinite),
+		'索引器打分与输出全有限'
 	);
 }
 
@@ -5203,6 +5439,29 @@ for (const model of DIFFUSION_MODELS) {
 // 这里把"全开"的流程逐层拼一遍图，只验几何与接线（数学部分前面已经验过）。
 {
 	const posterTags = new Set<string>();
+	// 层 chip 上的"重复结构"标注：`× N 周期` 必须真能还原真实层数（+ tail 的余数），
+	for (const model of MODELS) {
+		const rep = model.layerRepeat;
+		if (!rep) continue;
+		const realLayers = model.real.num_layers;
+		const shown = model.cfg.num_layers;
+		if (rep.unit === '周期') {
+			const tailMatch = rep.tail?.match(/(\d+)/);
+			const tail = tailMatch ? Number(tailMatch[1]) : 0;
+			assert(
+				shown * rep.times + tail === realLayers,
+				`${model.id}：层 chip 标"× ${rep.times} 周期${rep.tail ?? ''}"= ${shown}×${rep.times}+${tail} = ${
+					shown * rep.times + tail
+				} 层，真实 ${realLayers} 层`
+			);
+		} else {
+			assert(
+				rep.times === realLayers,
+				`${model.id}：层 chip 标"真实 ${rep.times} 层"，真实 ${realLayers} 层`
+			);
+		}
+	}
+
 	for (const model of MODELS) {
 		for (let layer = 0; layer < model.cfg.num_layers; layer++) {
 			const flow = buildLlmFlow({

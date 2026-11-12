@@ -21,7 +21,7 @@ export const CONFIG: ModelConfigLike & { seed: number } = {
 	// ── 主干 ──────────────────────────────
 	num_layers: 4, // 4 层
 	d_model: 8, // 隐藏维度：8 维，一屏放得下
-	first_k_dense: 2, // 前 2 层是 dense FFN，后 2 层是 MoE
+	first_k_dense: 3, // 前 3 层是 dense FFN、第 4 层起 MoE（真实 DeepSeek-R1 `first_k_dense_replace: 3`）
 
 	// ── Attention（最简单的 MHA）──────────
 	num_heads: 2, // 2 个头
@@ -39,7 +39,7 @@ export const CONFIG: ModelConfigLike & { seed: number } = {
 	qk_rope_head_dim: 2, // 每头位置编码占的维度（真实 64）——不可压缩，必须单独缓存
 	v_head_dim: 3, // 每头 V 维度（真实 128，与 qk_nope_head_dim 相等）
 
-	// ── Dense FFN（前 2 层）───────────────
+	// ── Dense FFN（前 3 层）───────────────
 	dense_intermediate: 8,
 
 	// ── MoE（后 2 层）─────────────────────
@@ -209,7 +209,12 @@ export const REAL_V4_FLASH = {
 } as const;
 
 /** 真实维度（界面上标注"真实 size 是多少、缩小了几倍"用） */
-export type RealDims = typeof REAL_R1 | typeof REAL_V4_FLASH | typeof REAL_V4_1 | typeof REAL_QWEN3_8;
+export type RealDims =
+	| typeof REAL_R1
+	| typeof REAL_V4_FLASH
+	| typeof REAL_V4_1
+	| typeof REAL_QWEN3_8
+	| typeof REAL_GLM;
 
 /**
  * 一个**代表模型**：缩放配置 + 真实维度 + 逐层结构。
@@ -243,6 +248,12 @@ export interface ModelSpec {
 	 */
 	layerSegments?: { label: string; from: number }[];
 	/**
+	 * 真实层栈 = 这里列出的层**重复多少遍**（可选）。有它时，层选择器末尾标一个 `× N`，
+	 * 说明"后面是同一个重复结构，省掉了"；`tail` 是不成整周期的余数（GLM 的 MTP 收尾层），
+	 * `note` 放悬停说明。**层与层不一样、折不起来**的模型不填这个字段，层就逐层全列出来。
+	 */
+	layerRepeat?: { times: number; unit: '周期' | '层'; tail?: string; note?: string };
+	/**
 	 * 层故事里的残差形态：
 	 * `none` = 没有残差阶段；`plain` = 普通残差（x + 子层输出，每层两次）；`mhc` = V4 的 mHC
 	 * （`hc_mult` 条并行残差流 + 每子层 pre/post 混合 + 末尾 `hc_head` 压回）。
@@ -250,17 +261,19 @@ export interface ModelSpec {
 	residual: 'none' | 'plain' | 'mhc';
 }
 
-/** R1：前 2 层 dense FFN、其余 MoE；注意力可选 MHA / MLA */
+/** R1：前 3 层 dense FFN、其余 MoE；注意力可选 MHA / MLA */
 export const R1_MODEL: ModelSpec = {
 	id: 'r1',
 	name: 'DeepSeek R1',
-	desc: '61 层、MLA 注意力 + 细粒度 MoE。这里缩成 4 层（前 2 层 dense FFN、其余 MoE），注意力可选 MHA 或 MLA。',
+	desc: '61 层、MLA 注意力 + 细粒度 MoE。这里缩成 4 层（前 3 层 dense FFN、第 4 层起 MoE），注意力可选 MHA 或 MLA。',
 	cfg: CONFIG,
 	real: REAL_R1,
-	ffnByLayer: ['dense-ffn', 'dense-ffn', 'deepseek-moe', 'deepseek-moe'],
+	ffnByLayer: ['dense-ffn', 'dense-ffn', 'dense-ffn', 'deepseek-moe'],
 	attnByLayer: [null, null, null, null],
 	attnChoices: ['mha', 'mla'],
-	layerLabels: ['dense', 'dense', 'MoE', 'MoE'],
+	layerLabels: ['dense', 'dense', 'dense', 'MoE'],
+	// 真实 61 层全是同一个 MLA + MoE，只有"前 3 层 dense"这一处例外
+	layerRepeat: { times: 61, unit: '层', note: '真实 61 层：前 3 层 dense FFN，其余 58 层 MoE；注意力全是 MLA' },
 	residual: 'plain'
 };
 
@@ -276,6 +289,8 @@ export const V4_FLASH_MODEL: ModelSpec = {
 	attnChoices: [],
 	layerLabels: ['SWA', 'SWA', 'C4', 'C128'],
 	// V4 的残差是 mHC（4 条并行流）
+	// 真实 43 层：全 MoE，注意力按 compress_ratios 在 SWA / C4 / C128 之间轮转
+	layerRepeat: { times: 43, unit: '层', note: '真实 43 层：全 MoE，SWA / C4 / C128 三类层轮转（前 3 层还是 hash 路由）' },
 	residual: 'mhc'
 };
 
@@ -433,6 +448,8 @@ export const V4_1_FLASH_MODEL: ModelSpec = {
 		{ label: '解码器', from: 5 }
 	],
 	// V4.1 的残差是 mHC（Single-Pass 变体，数值与 V4 相同）
+	// 真实 40 层 = 20 编码器 + 20 解码器，正好是这里 8 层的 5 遍
+	layerRepeat: { times: 40, unit: '层', note: '真实 40 层 = 20 编码器（滑窗 + 压缩组）+ 20 解码器（ratio-1 全局）；这里每段各取一段示意' },
 	residual: 'mhc'
 };
 
@@ -522,10 +539,137 @@ export const QWEN3_8_MODEL: ModelSpec = {
 	layerLabels: ['GDN', 'GDN', 'GDN', 'GAttn'],
 	// 全 dense 没有 MoE 层的颜色区分，用注意力类型上色：GDN 蓝（3 层"记"）、GAttn 紫（1 层"查"）
 	layerTones: ['blue', 'blue', 'blue', 'purple'],
+	// 真实 64 层 = 16 个周期（48 GDN + 16 GAttn）
+	layerRepeat: { times: 16, unit: '周期', note: '真实 64 层 = 48 GDN + 16 GAttn：这 4 层就是最小周期，重复 16 遍' },
 	residual: 'plain'
 };
 
-export const MODELS: ModelSpec[] = [R1_MODEL, V4_FLASH_MODEL, V4_1_FLASH_MODEL, QWEN3_8_MODEL];
+// ── GLM-5.3-Flash（KDA 3 : DSA 1 混合注意力）───────────────
+/**
+ * GLM-5.3-Flash 的缩放版
+ *
+ *   真实 `layer_types` 45 项：`linear_attention`（KDA）与 `deepseek_sparse_attention`
+ *   （DSA）按 **3:1** 交替，DSA 落在索引 3 / 7 / 11 / … / 43（共 11 层），其余 34 层 KDA。
+ *   演示缩成 **4 层 = 一个周期**：层 0-2 KDA、层 3 DSA。
+ *
+ * 结构保真的几个点：
+ *   ① KDA 状态 [4 × 4]：单头（真实 64 头 × [128 × 128]），**V 头数 = QK 头数**（与 GDN 的 3:1 相反）；
+ *   ② α 是**逐通道**的（每行一个系数，来自 f = x·W_f 的 4 个 logits），且被 `gate_lower_bound = -5` 夹住；
+ *   ③ 短卷积 kernel = 4（真实 `short_conv_kernel_size: 4`）——KDA 唯一的位置信息来源；
+ *   ④ 全局层是 **NoPE MLA**（真实 `qk_rope_head_dim: 0`、`mla_use_nope: true`）+ 索引器 top-k；
+ *   ⑤ 前 3 层 dense FFN、其余 MoE（真实 `first_k_dense_replace: 3`）；
+ *   ⑥ 残差 mHC（真实 `hc_mult: 4`，演示 2 条流，与 V4 演示同口径）。
+ *
+ * 演示省略（标注真实）：KDA 的逐通道短卷积权重（演示共用一个 4-tap 核）、
+ * 索引器 Key 的 IndexPool 池化（`index_kpool: 4`，8 个 token 太小看不出池化）、
+ * 视觉塔（`vision_config`，depth 24 / patch 14 / 448²）、MTP 第 45 层、fp8 权重。
+ */
+export const GLM_CFG: ModelConfigLike & { seed: number } = {
+	seq_len: 8, // 线性层要有足够历史才看得出"状态被压缩"
+	vocab_size: 12,
+	causal: true,
+
+	num_layers: 4, // 一个周期（真实 45 = 11 周期 + 1 层收尾）
+	d_model: 8,
+	first_k_dense: 3, // 真实 first_k_dense_replace: 3（前 3 层 dense，其余 MoE）
+
+	// ── KDA（线性注意力，34 层）──────────
+	// 状态 = [kda_heads×head_dim, kda_heads×v_head_dim] = 单头 [4 × 4]（真实 64 头 × [128 × 128]）
+	kda_heads: 1,
+	kda_head_dim: 4,
+	kda_v_head_dim: 4,
+	kda_gate_lower_bound: -5, // 真实 gate_lower_bound: -5.0
+	kda_short_conv_kernel_size: 4, // 真实 short_conv_kernel_size: 4
+
+	// ── DSA（稀疏全局注意力，11 层）──────
+	// Q 头 2 × nope 3；**没有 rope 段**（真实 qk_rope_head_dim: 0）
+	num_heads: 2,
+	head_dim: 3,
+	qk_nope_head_dim: 3,
+	qk_rope_head_dim: 0,
+	v_head_dim: 3,
+	q_lora_rank: 3, // 真实 1536
+	kv_lora_rank: 2, // 真实 512
+	index_n_heads: 2, // 真实 32
+	index_head_dim: 2, // 真实 128
+	index_topk: 3, // 真实 2048
+
+	// ── FFN（前 3 层 dense + 第 4 层 MoE）──
+	dense_intermediate: 8,
+	moe_intermediate: 4,
+	num_routed_experts: 4, // 真实 288
+	num_shared_experts: 1,
+	top_k: 2, // 真实 8
+
+	// ── 残差 mHC ────────────────────────
+	hc_mult: 2, // 真实 4（演示 2 条流，与 V4 演示同口径）
+	hc_sinkhorn_iters: 20,
+	hc_eps: 1e-6,
+
+	seed: 42
+};
+
+/** GLM-5.3-Flash 真实 config（`zai-org/GLM-5.3-Flash/config.json` 的 text_config） */
+export const REAL_GLM = {
+	num_layers: 45,
+	d_model: 4096,
+	layout: '11 × (3 × (KDA→FFN) → 1 × (DSA→FFN)) + 1',
+	// 线性层（KDA）：与 GDN 同族但 V 头数 = QK 头数、α 逐通道且有下限
+	kda_heads: 64,
+	kda_head_dim: 128,
+	kda_v_head_dim: 128,
+	kda_gate_lower_bound: -5,
+	kda_short_conv_kernel_size: 4,
+	kda_layers: 34,
+	// 全局层（DSA = NoPE MLA + 稀疏索引）
+	num_heads: 64,
+	qk_nope_head_dim: 256,
+	qk_rope_head_dim: 0, // **NoPE**：整个模型不做位置编码
+	v_head_dim: 256,
+	head_dim: 256, // 单头维（= qk_nope，NoPE 所以没有 rope 段）
+	q_lora_rank: 1536,
+	kv_lora_rank: 512,
+	dsa_layers: 11,
+	index_n_heads: 32,
+	index_head_dim: 128,
+	index_topk: 2048,
+	index_kpool: 4, // IndexPool：4 个索引器 Key 池化成 1 个
+	// MoE
+	dense_intermediate: 12288,
+	moe_intermediate: 2048,
+	num_routed_experts: 288,
+	num_shared_experts: 1,
+	top_k: 8,
+	routed_scaling_factor: 2.5,
+	first_k_dense_replace: 3,
+	// 上下文 / 词表 / 残差
+	context: 1048576, // 1M
+	vocab_size: 154880,
+	hc_mult: 4,
+	hc_sinkhorn_iters: 20,
+	mtp_layers: 1, // 第 45 层是 MTP 头
+	vision: 'depth 24 / hidden 1024 / patch 14 / 448²'
+} as const;
+
+/** GLM-5.3-Flash（320B-A18B 结构）：KDA 3 : DSA 1 混合注意力逐层固定（3 KDA + 1 DSA） */
+export const GLM_FLASH_MODEL: ModelSpec = {
+	id: 'glm-5.3-flash',
+	name: 'GLM-5.3-Flash',
+	desc: '45 层 "KDA 3 : DSA 1" 混合注意力：34 层 KDA（Kimi Delta Attention，逐通道遗忘门 + −5 下限 + 短卷积，无 KV 缓存）+ 11 层 DSA（NoPE MLA + 索引器 top-2048 稀疏全局）。1M 上下文、原生多模态、mHC 残差。这里缩成 4 层 = 一个周期。',
+	cfg: GLM_CFG,
+	real: REAL_GLM,
+	ffnByLayer: ['dense-ffn', 'dense-ffn', 'dense-ffn', 'deepseek-moe'],
+	attnByLayer: ['kda', 'kda', 'kda', 'glm-dsa'],
+	attnChoices: [],
+	layerLabels: ['KDA', 'KDA', 'KDA', 'DSA'],
+	// KDA 蓝（3 层"记"）、DSA 紫（1 层"查"）——与 Qwen3.8 的 GDN/GAttn 同色语言
+	layerTones: ['blue', 'blue', 'blue', 'purple'],
+	// 真实 45 层 = 11 个周期 + 1 层 MTP 收尾
+	layerRepeat: { times: 11, unit: '周期', tail: ' + 1 层', note: '真实 45 层 = 11 × 这 4 层 + 1 层 MTP；注意力 3:1 循环，FFN 只有前 3 层是 dense，第 4 层起全 MoE' },
+	residual: 'mhc'
+};
+
+export const MODELS: ModelSpec[] = [R1_MODEL, V4_FLASH_MODEL, V4_1_FLASH_MODEL, QWEN3_8_MODEL, GLM_FLASH_MODEL];
 
 export function getModel(id: string): ModelSpec {
 	return MODELS.find((m) => m.id === id) ?? R1_MODEL;

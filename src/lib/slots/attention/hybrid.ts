@@ -598,7 +598,7 @@ export function hybridHeadSteps(
 									[S, hd],
 									[S, R.head_dim],
 									'head',
-									'← head 0（上一页那 8 列的前 4 列，没做每头归一化）'
+									`← head 0（上一页 ${S} 列的前 ${hd} 列，还没做每头归一化）`
 								),
 								output: ref(
 									'q_0′',
@@ -844,7 +844,7 @@ export function hybridTailSteps(
 		{
 			id: `${prefix}-score`,
 			kind: 'MATMUL',
-			diagram: flow(['q', 'kv', 'ckv', 'itop']),
+			diagram: flow(['q', 'kv', 'ckv']),
 			label: nE
 				? `每个头算 Q_h·K_hᵀ 再除以 √${hd} 缩放，得到分数矩阵 S。K 是**所有真实列**拼起来的：前 ${S} 列是每个 token 的**精确 KV**（**蓝框**；每行只有滑窗内那 ${W} 个是活的，其余会被掩码）、后 ${nE} 列是${poolSrc ? `**第 ${poolLayer} 层共享的压缩 KV**（**琥珀框**）——本层不重算，直接读` : '**压缩条目**（**琥珀框**）'}——所以这一步就把"局部精确 + 远处压缩"放进同一个矩阵了。sink 偏置**不在这里**（它不是点积，是直接加在分数上的一项，见下）`
 				: `每个头算 Q_h·K_hᵀ 再除以 √${hd} 缩放，得到分数矩阵 S。K 就是滑窗里那 ${S} 个 token 的精确 KV（单头，K = V）。sink 偏置**不在这里**（它不是点积，是直接加在分数上的一项，见下）`,
@@ -925,9 +925,9 @@ export function hybridTailSteps(
 				`V 的前 ${S + nE} 行**就是上一页那个 K**（K = V 共用），最后一行是 sink 的 V = 0。` +
 				`链尾那段**逆 RoPE**：每头输出里只有末尾 ${dr} 维（真实 ${R.rope_head_dim} 维）带着 K 的绝对旋转 R(j)，` +
 				`按查询位置再转一次 R(−i) 就只剩相对量 R(j−i)——就是框出来的那几列；其余 ${H - 1} 个头一样处理`,
-			formula: nE
-				? 'S_{ij}=-\\infty\\ (\\text{masked})\\ \\Rightarrow\\ P=\\mathrm{softmax}(S)\\ \\Rightarrow\\ O=P\\,V\\ \\Rightarrow\\ O\\mathcal{R}(-i)'
-				: 'S_{i,\\text{sink}}=a_h,\\qquad P=\\mathrm{softmax}(S)\\ \\Rightarrow\\ O=P\\,V\\ \\Rightarrow\\ O\\mathcal{R}(-i)',
+			// 同一个式子对"带压缩条目"和"纯滑窗"都成立：sink 那一列恒为 a_h、被掩码的位置是 −∞
+			formula:
+				'S_{i,\\text{sink}}=a_h,\\qquad S_{ij}=-\\infty\\ (\\text{掩码处}),\\qquad P=\\mathrm{softmax}(S)\\ \\Rightarrow\\ O=P\\,V\\,\\mathcal{R}(-i)',
 			tensors: [
 				{
 					name: `${prefix}-attn-softmax-av`,
@@ -1019,7 +1019,7 @@ export function hybridTailSteps(
 		{
 			id: `${prefix}-out-a`,
 			kind: 'PROJECT',
-			diagram: flow(['out']),
+			diagram: flow(['inv', 'out']),
 			label: `逆 RoPE 已经在上一页的**链尾**做完了（${H} 个头各自的 ${hd} 维都成了 O_h′），这一页只剩**分组低秩投影**：${G} 组各自把 ${perGroup * hd} 维降到 ${oLora} 维（真实 ${R.o_groups} 组、每组 ${R.d_model} → ${R.o_lora_rank}）`,
 			formula: '\\tilde o^{(g)}=\\tilde o^{(g)}W_O^{A(g)}',
 			tensors: [
@@ -1059,7 +1059,7 @@ export function hybridTailSteps(
 		{
 			id: `${prefix}-out-b`,
 			kind: 'CONCAT',
-			diagram: flow(['inv', 'out']),
+			diagram: flow(['out']),
 			label: `${G} 组各自的低秩结果拼起来，再过 W_O^B 回到 ${D} 维（真实 ${R.o_groups} × ${R.o_lora_rank} = ${R.o_groups * R.o_lora_rank} → ${R.d_model}）。每组只在自己那段里做低秩，参数比一个 ${H * hd}×${D} 的大矩阵少得多`,
 			formula:
 				'u=\\mathrm{Concat}\\!\\left(\\tilde o^{(1)},\\dots,\\tilde o^{(G)}\\right)W_O^B',

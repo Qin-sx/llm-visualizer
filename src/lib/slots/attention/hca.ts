@@ -35,7 +35,7 @@ export const hca: SemanticsSpec<HybridTrace> = {
 	id: 'hca',
 	slot: 'attention',
 	name: '高压缩注意力 (HCA)',
-	desc: '滑窗 + 128 倍压缩历史，稠密参与：压缩条目本来就少，所以没有 indexer，全部进同一次 softmax。与 CSA 是同一套骨架的两档配置。',
+	desc: '滑窗 + 128 倍压缩历史（演示缩成 4 倍），稠密参与：压缩条目本来就少，所以没有 indexer，全部进同一次 softmax。与 CSA 是同一套骨架的两档配置。',
 	formula:
 		'\\text{HCA}=\\underbrace{\\text{SWA}}_{\\text{最近 }W\\text{ 个精确 KV}}+\\underbrace{\\text{compress}_{128}}_{\\text{条目少，全看}}',
 	defaultDepth: 'L2',

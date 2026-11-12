@@ -9,8 +9,11 @@
 import type { StageSpec } from '$lib/core/flow';
 import type { Mat, Vec } from '$lib/core/mat';
 import { REAL_R1 } from '$lib/model/config';
+import { rmsNorm } from '$lib/core/mat';
 
 export interface HeadData {
+	/** 最后一层的隐藏态整块 [seq × d_model]（`final-norm` 页要逐行播） */
+	hidden: Mat;
 	/** 最后一个位置的隐藏态 [d_model] */
 	last: Vec;
 	/** 词表投影矩阵 [d_model × vocab] */
@@ -32,7 +35,7 @@ export const nextTokenHead: StageSpec<HeadData> = {
 	sub: '隐藏态 → 词表分数 → 下一个 token',
 	desc: '取最后一个位置的隐藏态，与词表矩阵相乘得到每个 token 的分数（logits），softmax 之后就是词表上的概率分布。',
 
-	steps({ last, table, logits, probs, topN }, cfg) {
+	steps({ hidden, last, table, logits, probs, topN }, cfg) {
 		const { vocab_size: V, d_model: D, seq_len: S } = cfg;
 		const lastIdx = S - 1;
 		const top = probs
@@ -40,7 +43,47 @@ export const nextTokenHead: StageSpec<HeadData> = {
 			.sort((a, b) => b.p - a.p)
 			.slice(0, topN);
 
+		// 最后一层输出 → RMSNorm → LM Head。演示里 LM Head 直接用 x_L 算 logits：
+		// 不含可学 γ 的 RMSNorm 只是整行乘一个正标量 1/rms(x)，正缩放不改变 argmax，
+		// 所以两种算法的**预测 token 相同**，数字不必重算。
+		const lastRow: Mat = [last];
+		const normedRow = rmsNorm(lastRow);
+		const normedAll = rmsNorm(hidden);
+
 		return [
+			{
+				id: 'final-norm',
+				kind: 'PROJECT',
+				label: `模型最后一层之后还要做一次 RMSNorm 才交给 LM Head——分母是这一行 ${D} 个数的均方根（${Math.sqrt(
+					lastRow[0].reduce((a, v) => a + v * v, 0) / D
+				).toFixed(2)}），整行除以它，所以这一步只缩放、不改变方向。真实模型还乘一个学出来的 γ（这里省略）。`,
+				formula: 'z=\\mathrm{RMSNorm}(x_{L})=\\frac{x_{L}}{\\sqrt{\\tfrac1D\\sum_k x_{L,k}^2}}',
+				tensors: [
+					{
+						name: 'final-norm-view',
+						kind: 'transform',
+						shape: [S, D],
+						cellSize: 34,
+						op: 'RMSNorm',
+						input: {
+							name: 'X_L',
+							shape: [S, D],
+							data: hidden,
+							realShape: [S, REAL_R1.d_model],
+							label: '← 最后一层的输出（每行一个位置）'
+						},
+						output: {
+							name: 'Z',
+							shape: [S, D],
+							data: normedAll,
+							realShape: [S, REAL_R1.d_model],
+							label: `↓ 只有最后一行（第 ${lastIdx} 个位置）会进词表投影`
+						},
+						detailNote:
+							'演示里词表投影直接用 x_L 算 logits：这一步只是把整行乘一个正标量，softmax 之后 top-1 不变，所以两种算法给出同一个预测 token。真实模型一定会做这一步（并且带可学的 γ）'
+					}
+				]
+			},
 			{
 				id: 'lm-head-project',
 				kind: 'PROJECT',

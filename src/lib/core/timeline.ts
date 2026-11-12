@@ -33,6 +33,14 @@ export interface Player {
 	/** 直接跳到第 i 步的开头 */
 	seekStep(i: number): void;
 	/**
+	 * 跳到第 i 步开头并**只播这一步**，播完自动停下。
+	 *
+	 * 海报上点一个框 = "把这一步放给我看"：用 `seekStep + play` 的话，这一步的动画一
+	 * 播完就顺着往下走，用户看到的是"下一页"；单页播放停在页末，画面正好停在这一步
+	 * 算完的样子，再点播放才继续。
+	 */
+	playStep(i: number): void;
+	/**
 	 * 跳到第 i 步内部的某个比例（`0..1`）。
 	 *
 	 * 页级"本页播放"接管过之后要**交还**控制权时用：先把总播放器挪到"现在显示的位置"，
@@ -100,7 +108,13 @@ export function createPlayer(
 
 	const atEnd = () => tl.time() >= total - EPS;
 
+	/** 单页播放用的小 tween（驱动 `tl.time`），切换播放模式前必须停掉 */
+	const once = { t: 0 };
+	let speed = 1;
+	const stopOnce = () => gsap.killTweensOf(once);
+
 	const play = () => {
+		stopOnce();
 		if (atEnd()) {
 			tl.time(0);
 			emit();
@@ -110,6 +124,7 @@ export function createPlayer(
 	};
 
 	const pause = () => {
+		stopOnce();
 		tl.pause();
 		onPlayState?.(false);
 	};
@@ -122,31 +137,59 @@ export function createPlayer(
 			else play();
 		},
 		next() {
+			stopOnce();
 			tl.pause();
 			tl.time(starts[Math.min(steps.length - 1, cur + 1)]);
 		},
 		prev() {
+			stopOnce();
 			tl.pause();
 			tl.time(starts[Math.max(0, cur - 1)]);
 		},
 		seekRatio(r) {
+			stopOnce();
 			tl.pause();
 			tl.time(Math.min(1, Math.max(0, r)) * total);
 		},
 		seekStep(i) {
+			stopOnce();
 			tl.pause();
 			tl.time(starts[Math.min(steps.length - 1, Math.max(0, i))]);
 		},
+		playStep(i) {
+			const idx = Math.min(steps.length - 1, Math.max(0, i));
+			const from = starts[idx];
+			// 停在**段边界前 2ms**：正好落在边界上时 `emit` 会把它判成下一段的第 0 帧
+			const to = Math.max(from, ends[idx] - 0.002);
+			stopOnce();
+			tl.pause();
+			once.t = from;
+			tl.time(from);
+			gsap.to(once, {
+				t: to,
+				duration: Math.max(0.001, (to - from) / speed),
+				ease: 'none',
+				onUpdate: () => tl.time(once.t),
+				onComplete: () => {
+					tl.pause();
+					onPlayState?.(false);
+				}
+			});
+			onPlayState?.(true);
+		},
 		seekStepRatio(i, r) {
+			stopOnce();
 			tl.pause();
 			const idx = Math.min(steps.length - 1, Math.max(0, i));
 			const dur = stepDurationMs(steps[idx]) / 1000;
 			tl.time(starts[idx] + Math.min(1, Math.max(0, r)) * dur);
 		},
 		setSpeed(s) {
-			tl.timeScale(s);
+			speed = s > 0 ? s : 1;
+			tl.timeScale(speed);
 		},
 		restart() {
+			stopOnce();
 			tl.pause();
 			tl.timeScale(1);
 			tl.time(0);

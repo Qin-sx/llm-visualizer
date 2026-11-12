@@ -13,8 +13,8 @@
  * 递推在 fp32 累加 `mamba_ssm_dtype: float32`，防误差累积）。
  *
  * 步骤划分（7 步，粒度对齐 MLA 的"一个算子一页"）：
- *   1  gdn-qk     Q / K 投影 + RoPE（两个并行 matmul + 两个 hideInput 变换）
- *   2  gdn-v      V 投影（V 头数 ≠ QK 头数是 GDN 的结构特征）
+ *   1  gdn-qkv    Q / K / V 三个并行投影（**没有 RoPE**，见 gdn-conv 的说明）
+ *   2  gdn-conv   kernel = 4 的因果短卷积（逐通道，权重是训练学到的参数）
  *   3  gdn-gates  α（遗忘）/ β（delta）两个门控
  *   4  gdn-pred   预测**循环**（8 轮：每轮 S̃ = αS 出现 → p = kᵀ·S̃）
  *   5  gdn-err    误差**循环**（8 轮：每轮 e = v − p 逐元素相减）
@@ -22,15 +22,22 @@
  *   7  gdn-read   读出（qᵀ·S）+ 输出投影 Y·W_o
  */
 import {
+	causalConv,
 	matScale,
 	matmul,
 	randMat,
-	rope,
 	zeros,
 	type Mat,
 	type Vec
 } from '$lib/core/mat';
-import type { DataflowEdge, DataflowNode, LayerCtx, SemanticsSpec, Step } from '$lib/core/types';
+import type {
+	DataflowEdge,
+	DataflowNode,
+	DataflowSpec,
+	LayerCtx,
+	SemanticsSpec,
+	Step
+} from '$lib/core/types';
 import { REAL_QWEN3_8 } from '$lib/model/config';
 
 /** 每 token 的 σ（数据依赖门控）：β ∈ (0,1) */
@@ -57,6 +64,12 @@ export interface GdnWeights {
 	A_log: number;
 	/** dt_bias：真实初始化为 1（torch.ones，sglang qwen3_5.py:470） */
 	dt_bias: number;
+	/**
+	 * 短卷积核 [4]（逐通道共用，demo 里全通道同值）。
+	 * 真实是 depthwise `Conv1d` 的 weight `[conv_dim, 1, d_conv]`——**训练学到的参数**，
+	 * 推理时冻结；不是从 x 算出来的（时变的是 α / β 那两个门）。
+	 */
+	w_conv: Vec;
 	/** [V 维 × d_model]——读出后的输出投影 */
 	W_o: Mat;
 }
@@ -64,11 +77,17 @@ export interface GdnWeights {
 export interface GdnTrace {
 	out: Mat;
 	x: Mat;
-	/** RoPE 后的 Q [seq × qk 维] */
+	/** 投影后、短卷积前的 Q [seq × qk 维] */
+	qProj: Mat;
+	/** 投影后、短卷积前的 K [seq × qk 维] */
+	kProj: Mat;
+	/** 投影后、短卷积前的 V [seq × v 维] */
+	vProj: Mat;
+	/** 短卷积后的 Q [seq × qk 维]（递推实际用的） */
 	qFlat: Mat;
-	/** RoPE 后的 K [seq × qk 维] */
+	/** 短卷积后的 K [seq × qk 维] */
 	kFlat: Mat;
-	/** V [seq × v 维] */
+	/** 短卷积后的 V [seq × v 维] */
 	vFlat: Mat;
 	/** 门控投影 ab [seq × 2]（第 0 列 a / 第 1 列 b，bands 分段） */
 	ab: Mat;
@@ -101,11 +120,19 @@ export interface GdnTrace {
 	yRows: Mat;
 }
 
+/** 取这张数据流图、把本步正在算的节点标出来（各步共用同一张图，只换高亮） */
+function flow(active: string[], hint?: string): DataflowSpec {
+	return { nodes: GDN_DIAGRAM_NODES, edges: GDN_DIAGRAM_EDGES, active, hint: hint ?? GDN_HINT };
+}
+
+const GDN_HINT =
+	'x 在左边；q / k / v 从三路投影来，各过一遍 kernel=4 的因果短卷积（层里没有 RoPE），α（遗忘，标量）与 β（写入门）从右边喂进状态 S；S 每 token 就地更新（衰减 + delta rule），读出 y 再投影成 O。';
+
 export const gdn: SemanticsSpec<GdnTrace> = {
 	id: 'gdn',
 	slot: 'attention',
 	name: 'Gated DeltaNet (GDN)',
-	desc: '线性注意力：历史压进固定大小的状态 S（delta rule + 遗忘门），缓存不随序列涨；Q/K/V 各投影后逐 token 更新状态、用查询读出。',
+	desc: '线性注意力：历史压进固定大小的状态 S（delta rule + 遗忘门），缓存不随序列涨；Q/K/V 各投影后先过 kernel=4 的**因果短卷积**，再逐 token 更新状态、用查询读出。层内**没有 RoPE**——位置信息来自短卷积（局部）与状态递推（长程）。',
 	formula:
 		'\\tilde S_{t-1}=\\alpha_t S_{t-1},\\quad e_t=v_t-\\tilde S_{t-1}^{\\top}k_t,\\quad S_t=\\tilde S_{t-1}+\\beta_t k_t e_t^{\\top},\\quad y_t=S_t^{\\top}q_t',
 	defaultDepth: 'L2',
@@ -118,6 +145,8 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			W_q: randMat(cfg.d_model, qk, rnd),
 			W_k: randMat(cfg.d_model, qk, rnd),
 			W_v: randMat(cfg.d_model, vd, rnd),
+			// 短卷积核：4 个 tap，远端更弱（真实是学出来的，形状像局部平滑）
+			w_conv: [0.9, 0.45, 0.25, 0.12],
 			W_ab: randMat(cfg.d_model, 2, rnd),
 			// A_log 随机（exp(A_log) ∈ (0.37, 1)，保证基础衰减率 < 1）；dt_bias = 1（真实 torch.ones）
 			A_log: rnd() * 2 - 2,
@@ -127,14 +156,20 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 	},
 
 	compute(x, ctx) {
-		const { seq_len: S, d_model: D, rope_theta: theta = 1e7 } = ctx.cfg;
+		const { seq_len: S } = ctx.cfg;
 		const qk = ctx.cfg.gdn_qk_heads! * ctx.cfg.gdn_qk_head_dim!;
 		const vd = ctx.cfg.gdn_v_heads! * ctx.cfg.gdn_v_head_dim!;
-		const { W_q, W_k, W_v, W_ab, A_log, dt_bias, W_o } = ctx.w as GdnWeights;
+		const { W_q, W_k, W_v, w_conv, W_ab, A_log, dt_bias, W_o } = ctx.w as GdnWeights;
 
-		const qFlat = rope(matmul(x, W_q), theta);
-		const kFlat = rope(matmul(x, W_k), theta);
-		const vFlat = matmul(x, W_v);
+		// ── 三路投影 + 短卷积 ────────────────────────────
+		// sglang 的 GDN 层里**没有 RoPE**（qwen3_5.py:1000 的 forward 不接 positions）：
+		// 位置信息全靠这一层 depthwise conv1d（kernel = 4），递推负责长程顺序。
+		const qProj = matmul(x, W_q);
+		const kProj = matmul(x, W_k);
+		const vProj = matmul(x, W_v);
+		const qFlat = causalConv(qProj, w_conv);
+		const kFlat = causalConv(kProj, w_conv);
+		const vFlat = causalConv(vProj, w_conv);
 		const ab = matmul(x, W_ab);
 		// ── 真实 GDN 门控（sglang fused_gdn_gating：per-V-head 标量，演示合并成每 token）──
 		//   g = -exp(A_log) * softplus(a + dt_bias);  alpha = exp(g);  beta = sigmoid(b)
@@ -189,6 +224,9 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 		return {
 			out,
 			x,
+			qProj,
+			kProj,
+			vProj,
 			qFlat,
 			kFlat,
 			vFlat,
@@ -212,7 +250,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 		const { seq_len: S, d_model: D } = ctx.cfg;
 		const qk = ctx.cfg.gdn_qk_heads! * ctx.cfg.gdn_qk_head_dim!;
 		const vd = ctx.cfg.gdn_v_heads! * ctx.cfg.gdn_v_head_dim!;
-		const { W_q, W_k, W_v, W_ab, A_log, dt_bias, W_o } = ctx.w as GdnWeights;
+		const { W_q, W_k, W_v, w_conv, W_ab, A_log, dt_bias, W_o } = ctx.w as GdnWeights;
 		const R = REAL_QWEN3_8;
 		/** 用第 3 个 token（中间）演示机制 */
 		const t = 3;
@@ -227,6 +265,28 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			data: trace.x,
 			realShape: [S, R.d_model]
 		};
+		// ── 短卷积的讲解矩阵（只看 k 的第 0 个通道，其它通道是同一套动作）──
+		// 第 0 行 = 卷积核；第 1~S 行：每格**已经是乘积** w_j·k_{t−j}，最右列 = 卷积后的 k̂_t。
+		// 画乘积而不是 k 原值，是为了让「同一行横向相加 = 最右列」真的成立。
+		const taps = w_conv.length;
+		const convRows: (number | null)[][] = [
+			[...w_conv, null],
+			...Array.from({ length: S }, (_, i) =>
+				Array.from({ length: taps + 1 }, (_, c) =>
+					c < taps ? (i - c >= 0 ? w_conv[c] * trace.kProj[i - c][0] : 0) : trace.kFlat[i][0]
+				)
+			)
+		];
+		const convRowLabels = ['w', ...Array.from({ length: S }, (_, i) => `t${i}`)];
+		/** 写算式用的那一行：最后一行吃满 4 个 tap */
+		const exRow = S - 1;
+		const exProd = Array.from(
+			{ length: taps },
+			(_, j) => `${w_conv[j].toFixed(2)}×(${trace.kProj[exRow - j][0].toFixed(2)})`
+		).join(' + ');
+		const exVal = trace.kFlat[exRow][0].toFixed(2);
+		const convNote = `每一项只看**同一列**的 4 个位置（下面逐项列出乘出来的数）：第 t 行第 c 个数 = 这 4 个乘积相加；t−j < 0 的行不存在，按 0 补。v 的每个通道各算一次，上面那张矩阵演示的是 k 的第 0 列。`;
+
 		const sRef = (name: string, data: Mat, label?: string, handoff?: string) => ({
 			name,
 			shape: [qk, vd],
@@ -237,15 +297,16 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 		});
 
 		return [
-			// ── 1. Q / K 投影 + RoPE ────────────────────────
+			// ── 1. Q / K / V 三路投影（无 RoPE，并成一步）────
 			{
-				id: 'gdn-qk',
+				id: 'gdn-qkv',
+				diagram: flow(['x', 'q', 'k', 'v']),
 				kind: 'PROJECT',
-				label: `把输入 X 投影成 Q 和 K（两个**独立**投影，可并行），再各自做 RoPE——位置信息必须进状态，否则状态记不住顺序`,
-				formula: 'q_t=\\mathrm{RoPE}(x_t W_q),\\quad k_t=\\mathrm{RoPE}(x_t W_k)',
+				label: `Q / K / V 三个**独立**投影放在同一步：三者都是 x·W 的 matmul，动作完全一样，只差权重与输出的宽度（K 与 Q 同宽，V 更宽）。**这一层没有 RoPE**——sglang 的 GDN 层 forward 根本不接 positions，位置信息交给下一步的短卷积和状态递推`,
+				formula: 'q_t=x_t W_q,\\quad k_t=x_t W_k,\\quad v_t=x_t W_v\\quad(\\text{NoPE})',
 				tensors: [
 					{
-						name: 'gdn-qk-q',
+						name: 'gdn-qkv-q',
 						kind: 'matmul',
 						shape: [S, qk],
 						row: 1,
@@ -263,38 +324,13 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 						out: {
 							name: 'q',
 							shape: [S, qk],
-							data: trace.qFlat,
+							data: trace.qProj,
 							realShape: [S, realQk[0]],
-							label: '← 投影后（RoPE 前的 Q）'
+							label: '← 投影后、短卷积前的 Q'
 						}
 					},
 					{
-						name: 'gdn-qk-q-rope',
-						kind: 'transform',
-						shape: [S, qk],
-						row: 1,
-						parallel: true,
-						phase: 1,
-						chain: 0,
-						hideInput: true,
-						op: 'RoPE',
-						input: {
-							name: 'q',
-							shape: [S, qk],
-							data: trace.qFlat,
-							realShape: [S, realQk[0]]
-						},
-						output: {
-							name: 'q_rope',
-							shape: [S, qk],
-							data: trace.qFlat,
-							realShape: [S, realQk[0]],
-							handoffId: 'q',
-							label: '↓ 第 {{step:gdn-read}} 步读出时用到'
-						}
-					},
-					{
-						name: 'gdn-qk-k',
+						name: 'gdn-qkv-k',
 						kind: 'matmul',
 						shape: [S, qk],
 						row: 1,
@@ -312,57 +348,19 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 						out: {
 							name: 'k',
 							shape: [S, qk],
-							data: trace.kFlat,
+							data: trace.kProj,
 							realShape: [S, realQk[0]],
-							label: '← 投影后（RoPE 前的 K）'
+							label: '← 投影后、短卷积前的 K'
 						}
 					},
 					{
-						name: 'gdn-qk-k-rope',
-						kind: 'transform',
-						shape: [S, qk],
-						row: 1,
-						parallel: true,
-						phase: 1,
-						chain: 1,
-						hideInput: true,
-						op: 'RoPE',
-						input: {
-							name: 'k',
-							shape: [S, qk],
-							data: trace.kFlat,
-							realShape: [S, realQk[0]]
-						},
-						output: {
-							name: 'k_rope',
-							shape: [S, qk],
-							data: trace.kFlat,
-							realShape: [S, realQk[0]],
-							handoffId: 'k',
-							label: '↓ 第 {{step:gdn-pred}} 步预测时用到'
-						}
-					},
-					{
-						name: 'gdn-qk-note',
-						kind: 'shape',
-						wide: true,
-						shape: [S, qk],
-						note: `Q / K 各 ${ctx.cfg.gdn_qk_heads} 头 × ${ctx.cfg.gdn_qk_head_dim} 维（真实 ${R.gdn_qk_heads} 头 × ${R.gdn_qk_head_dim} 维）。RoPE 是保范数旋转（旋转前后模不变）——它必须发生在状态写入之前，线性投影与旋转不可交换。真实是 partial-RoPE（只转每头 1/4 维），演示整维旋转。`
-					}
-				]
-			},
-
-			// ── 2. V 投影 ───────────────────────────────────
-			{
-				id: 'gdn-v',
-				kind: 'PROJECT',
-				label: `V 投影：V 的**头数比 QK 多**（真实 48 vs 16 = 3:1）——状态是 [QK 维 × V 维] 的"值记忆"，V 头多 = 每份记忆更宽`,
-				formula: 'v_t=x_t W_v',
-				tensors: [
-					{
-						name: 'gdn-v-proj',
+						name: 'gdn-qkv-v',
 						kind: 'matmul',
 						shape: [S, vd],
+						row: 1,
+						parallel: true,
+						phase: 0,
+						chain: 2,
 						a: xRef,
 						b: {
 							name: 'W_v',
@@ -374,11 +372,141 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 						out: {
 							name: 'v',
 							shape: [S, vd],
+							data: trace.vProj,
+							realShape: [S, realV[0]],
+							label: '← 投影后、短卷积前的 V'
+						}
+					},
+					{
+						name: 'gdn-qkv-note',
+						kind: 'shape',
+						wide: true,
+						shape: [S, qk],
+						note: `Q / K 各 ${ctx.cfg.gdn_qk_heads} 头 × ${ctx.cfg.gdn_qk_head_dim} 维（真实 ${R.gdn_qk_heads} 头 × ${R.gdn_qk_head_dim} 维 = 2048），V 是 ${ctx.cfg.gdn_v_heads} 头 × ${ctx.cfg.gdn_v_head_dim} 维（真实 ${R.gdn_v_heads} × ${R.gdn_v_head_dim} = 6144）——**V 头数比 QK 多**是 GDN 的结构特征：状态是 [QK 维 × V 维] 的值记忆，V 更宽 = 每份记忆装得更满。三路投影没有先后关系，所以并排一起算。`
+					}
+				]
+			},
+
+			// ── 2. 短卷积（kernel = 4，位置信息的来源）──────
+			{
+				id: 'gdn-conv',
+				diagram: flow(['q', 'k', 'v', 'w', 'conv']),
+				kind: 'PROJECT',
+				label: `短卷积：对 Q / K / V **逐通道**做 kernel = ${taps} 的因果卷积（第 t 行只能看 t、t−1、t−2、t−3）。这是 GDN 层里唯一"看相邻上下文"的地方——它把最近 4 个 token 混进 k，状态写进去的记忆才带局部顺序；真实 sglang 用 depthwise \`Conv1d\`（\`linear_conv_kernel_dim: 4\`），权重是**训练学到的参数**，推理时冻结`,
+				formula: '\\hat k_t=\\sum_{j=0}^{3} w_j\\,k_{t-j}\\quad(k_{<0}=0)',
+				tensors: [
+					{
+						name: 'gdn-conv-win',
+						kind: 'matrix',
+						title: `短卷积：核压着 ${taps} 列往下滑（k 的第 0 通道）`,
+						shape: [S + 1, taps + 1],
+						row: 0,
+						phase: 0,
+						// 与下面三个竖式同一动画单元（布局仍在上一行，进度严格共享）
+						unit: 'conv',
+						sync: true,
+						// 和下面 q/k/v 那三张矩阵的格子一样大（22px）
+						cellSize: 22,
+						data: convRows,
+						rowLabels: convRowLabels,
+						colLabels: ['kₜ', ...Array.from({ length: taps - 1 }, (_, j) => `k₋${j + 1}`), 'k̂ₜ'],
+						// 数字一开始就全在（都是"已经收进来的历史"），只有琥珀框跟着播放一行行往下滑
+						animated: true,
+						noReveal: true,
+						highlightRowGroups: Array.from({ length: S }, (_, i) => [i + 1]),
+						// 与 transform 的 currentRow 同式（round），琥珀框才不会比文字早/晚一行
+						rowGroupMode: 'round',
+						highlightRows: [0, 0],
+						label: `← **第 0 行（w，琥珀框）就是卷积核 [${w_conv.map((w) => w.toFixed(2)).join(', ')}]**：第 j 格的 w_j 正压在下面第 j 列上。第 1~${S} 行是 k 的第 0 列右移 0/1/2/3 格（列 j = k_{t−j}，越界补 0）。每一格**已经是乘积** w_j·k_{t−j}，所以**同一行横向相加 = 最右列的 k̂_t**。写成一行就是 ${exProd} = ${exVal}（第 ${exRow} 行）。`
+					},
+					{
+						name: 'gdn-conv-q',
+						kind: 'transform',
+						shape: [S, qk],
+						row: 2,
+						parallel: true,
+						phase: 0,
+						chain: 0,
+						unit: 'conv',
+						op: '短卷积 (4)',
+						detailNote: convNote,
+						detailTerms: w_conv.map((coeff, j) => ({ coeff, rowDelta: -j })),
+						input: {
+							name: 'q',
+							shape: [S, qk],
+							data: trace.qProj,
+							realShape: [S, realQk[0]]
+						},
+						output: {
+							name: 'q̂',
+							shape: [S, qk],
+							data: trace.qFlat,
+							realShape: [S, realQk[0]],
+							handoffId: 'q',
+							label: '↓ 第 {{step:gdn-read}} 步读出时用到'
+						}
+					},
+					{
+						name: 'gdn-conv-k',
+						kind: 'transform',
+						shape: [S, qk],
+						row: 2,
+						parallel: true,
+						phase: 0,
+						chain: 1,
+						unit: 'conv',
+						op: '短卷积 (4)',
+						detailNote: convNote,
+						detailTerms: w_conv.map((coeff, j) => ({ coeff, rowDelta: -j })),
+						input: {
+							name: 'k',
+							shape: [S, qk],
+							data: trace.kProj,
+							realShape: [S, realQk[0]],
+							label: '↑ 上面 4 项演示的就是它的**第 0 列**'
+						},
+						output: {
+							name: 'k̂',
+							shape: [S, qk],
+							data: trace.kFlat,
+							realShape: [S, realQk[0]],
+							handoffId: 'k',
+							label: '↓ 第 {{step:gdn-pred}} 步预测时用到'
+						}
+					},
+					{
+						name: 'gdn-conv-v',
+						kind: 'transform',
+						shape: [S, vd],
+						row: 2,
+						parallel: true,
+						phase: 0,
+						chain: 2,
+						unit: 'conv',
+						op: '短卷积 (4)',
+						detailNote: convNote,
+						detailTerms: w_conv.map((coeff, j) => ({ coeff, rowDelta: -j })),
+						input: {
+							name: 'v',
+							shape: [S, vd],
+							data: trace.vProj,
+							realShape: [S, realV[0]]
+						},
+						output: {
+							name: 'v̂',
+							shape: [S, vd],
 							data: trace.vFlat,
 							realShape: [S, realV[0]],
 							handoffId: 'v',
 							label: '↓ 第 {{step:gdn-err}} 步算误差时用到'
 						}
+					},
+					{
+						name: 'gdn-conv-note',
+						kind: 'shape',
+						wide: true,
+						shape: [S, qk],
+						note: `卷积核 w = [${w_conv.map((w) => w.toFixed(2)).join(', ')}] 是**训练学到的参数**（depthwise conv1d 的 weight，每个通道一组 4 个 tap），不是从 x 算出来的——时变的是下一步的 α / β。**为什么要有它**：线性注意力把历史压成一个固定状态，单靠状态无法表达"最近几个 token 的顺序"；4 个 tap 的因果卷积把相邻 token 混一遍（越界补 0），局部顺序就进了 k̂。**为什么没有 RoPE**：delta rule 要求状态里的历史 key 与当前 key 在同一坐标系，逐步旋转会把它们转歪，所以 GDN 层内不加位置编码（sglang 里 RoPE 只在全局注意力层）。`
 					}
 				]
 			},
@@ -386,6 +514,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			// ── 3. 门控 α / β（真实 GDN 公式） ──────────────
 			{
 				id: 'gdn-gates',
+				diagram: flow(['x', 'g']),
 				kind: 'PROJECT',
 				label: `两个数据依赖的门控从同一个投影 in_proj_ba 来（真实 checkpoint 里 in_proj_b 和 in_proj_a 合并）：` +
 					`**α = 遗忘门**（先衰减旧状态）、**β = delta 更新门**（决定写多重）。α 不是直接 σ——是 exp(−exp(A_log)·softplus(a + dt_bias))，β 才是 σ(b)`,
@@ -486,6 +615,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			// ── 4. 预测循环（8 轮：S̃ → p） ────────────────
 			{
 				id: 'gdn-pred',
+				diagram: flow(['g', 'S', 'k']),
 				kind: 'MATMUL',
 				label: `delta rule 的"预测"**循环**：每个 token 都用当前状态预测它对应的值——8 轮顺序播，每轮 = 衰减后的状态 S̃ = α·S_{t−1} 出现 → k_tᵀ 左乘读出 p_t。p_t 就是"状态认为这个 key 对应什么值"，下一步和真正的 v 比出误差`,
 				formula: '\\tilde S_t=\\alpha_t S_{t-1},\\quad p_t=k_t^{\\top}\\tilde S_t',
@@ -519,6 +649,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			// ── 5. 误差循环（8 轮：e = v − p） ──────────────
 			{
 				id: 'gdn-err',
+				diagram: flow(['k', 'v', 'S']),
 				kind: 'ADD',
 				label: `delta rule 的"校准量"**循环**：每个 token 的误差 e_t = v_t − p_t（**逐元素相减**）——e 就是"状态欠了多少"，下一步按它写回。8 轮顺序播`,
 				formula: 'e_t=v_t-p_t',
@@ -551,6 +682,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			// ── 6. 状态写回循环（8 轮：Δ → S 常驻） + 快照栈收尾 ──
 			{
 				id: 'gdn-update',
+				diagram: flow(['k', 'v', 'g', 'S']),
 				kind: 'ADD',
 				label: `状态写回**循环**：8 个 token 依次把校准写回状态——每轮 Δ = k_t⊗e_t 出现 → S 就地更新（S ← αS + βΔ）。状态尺寸永远不变，这就是"线性注意力没有 KV 缓存"的全部秘密`,
 				formula: 'S_t=\\alpha_t S_{t-1}+\\beta_t\\,(k_t\\otimes e_t)',
@@ -612,6 +744,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 			// ── 7. 读出循环（8 轮：q_tᵀ·S_t → y_t）+ 输出投影 ──
 			{
 				id: 'gdn-read',
+				diagram: flow(['q', 'S', 'y', 'O']),
 				kind: 'MATMUL',
 				label: `读出**循环**：每个 token 都用**更新后的**状态读出 y_t = q_tᵀ·S_t（刚写进去的记忆自己马上能读）——8 轮顺序播，**每一轮的 y_t 都画出来**。全部 8 行的读出摞成 Y，过一次输出投影回到 d_model`,
 				formula: 'y_t=S_t^{\\top}q_t,\\quad O=Y\\,W_o',
@@ -658,13 +791,7 @@ export const gdn: SemanticsSpec<GdnTrace> = {
 							label: '↓ 这一层的输出，进 FFN / 残差'
 						}
 					}
-				],
-				diagram: {
-					nodes: GDN_DIAGRAM_NODES,
-					edges: GDN_DIAGRAM_EDGES,
-					active: ['y', 'O'],
-					hint: 'S 是每 token 就地更新的循环状态（δ rule）：k / v / 门控从左边喂进来，读出 y 从 S 取走。'
-				}
+				]
 			}
 		];
 	}
@@ -678,10 +805,12 @@ export const gdn: SemanticsSpec<GdnTrace> = {
  */
 export const GDN_DIAGRAM_NODES: DataflowNode[] = [
 	{ id: 'x', label: 'x', col: 0, row: 1, tone: 'input' },
-	{ id: 'q', label: 'q', sub: `[8 × 2]`, col: 2, row: 0, tone: 'latent' },
-	{ id: 'k', label: 'k', sub: `[8 × 2]`, col: 2, row: 2, tone: 'latent' },
-	{ id: 'v', label: 'v', sub: `[8 × 4]`, col: 3, row: 0, tone: 'latent' },
-	{ id: 'g', label: 'α, β', sub: '[8 × 1] 门控', col: 4, row: 0, tone: 'latent' },
+	{ id: 'q', label: 'q̂', sub: `[8 × 2]`, col: 2, row: 0, tone: 'latent' },
+	{ id: 'k', label: 'k̂', sub: `[8 × 2]`, col: 2, row: 2, tone: 'latent' },
+	{ id: 'v', label: 'v̂', sub: `[8 × 4]`, col: 3, row: 0, tone: 'latent' },
+	{ id: 'conv', label: 'conv', sub: 'kernel 4', col: 1, row: 3, tone: 'latent' },
+	{ id: 'w', label: 'w', sub: '[4] 卷积核', col: 0, row: 3, tone: 'weight' },
+	{ id: 'g', label: 'α, β', sub: '[8 × 2] α | β', col: 4, row: 0, tone: 'latent' },
 	{ id: 'S', label: 'S', sub: `[2 × 4] 状态（循环）`, col: 4, row: 2, tone: 'cache' },
 	{ id: 'y', label: 'y', sub: '[8 × 4] 读出', col: 5, row: 1, tone: 'result' },
 	{ id: 'O', label: 'O', sub: '[8 × 8]', col: 7, row: 1, tone: 'result' }
@@ -692,6 +821,11 @@ export const GDN_DIAGRAM_EDGES: DataflowEdge[] = [
 	{ from: 'x', to: 'k', label: 'W_k' },
 	{ from: 'x', to: 'v', label: 'W_v' },
 	{ from: 'x', to: 'g', label: 'W_ab' },
+	{ from: 'x', to: 'conv', label: 'q/k/v', enter: 'bottom' },
+	{ from: 'w', to: 'conv', label: 'w [4]', enter: 'bottom' },
+	{ from: 'conv', to: 'q', label: '短卷积', enter: 'bottom' },
+	{ from: 'conv', to: 'k', label: '', enter: 'bottom' },
+	{ from: 'conv', to: 'v', label: '', enter: 'bottom' },
 	{ from: 'k', to: 'S', label: 'k_t', enter: 'bottom' },
 	{ from: 'v', to: 'S', label: 'v_t', enter: 'bottom' },
 	{ from: 'g', to: 'S', label: 'α, β', enter: 'bottom' },

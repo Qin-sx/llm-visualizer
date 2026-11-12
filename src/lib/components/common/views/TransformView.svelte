@@ -133,6 +133,16 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 	const cap = $derived(((cols * cellSize + labelW) * 5) / 4);
 	const inRow = $derived(view.input.data?.[currentRow] ?? []);
 	const outRow = $derived(view.output.data?.[currentRow] ?? []);
+	/**
+	 * `detailTerms` 里的一项在当前行的乘积行：`coeff × 输入[t + rowDelta]`。
+	 * `t + rowDelta < 0` 时那行不存在——按 0 显示（就是短卷积的因果补零）。
+	 */
+	const termRow = (coeff: number, rowDelta: number) => {
+		const src = view.input.data?.[currentRow + rowDelta];
+		return src ? src.map((v) => coeff * v) : Array.from({ length: cols }, () => 0);
+	};
+	const termTitle = (coeff: number, rowDelta: number, i: number) =>
+		`${i === 0 ? '' : '+ '}${coeff.toFixed(2)} × ${view.input.name}[${rowDelta === 0 ? 't' : `t−${-rowDelta}`}]`;
 	const thenRow = $derived(view.then?.result.data?.[currentRow] ?? []);
 
 	const fmt = (v: number | null | undefined) =>
@@ -442,7 +452,18 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 		{:else}
 			<div class="detail-title">第 {currentRow} 行：</div>
 			<ValueRow title="输入" data={inRow} />
-			<ValueRow title={`${view.op} 之后`} data={outRow} />
+			{#if view.detailTerms?.length}
+				<!-- 逐项乘系数摊开（短卷积的 4 个 tap）：最后一行与"之后"那一行相等。
+				     竖排成一条竖式，读者能一眼加到底下那个结果 -->
+				<div class="calc">
+					{#each view.detailTerms as d, i (i)}
+						<ValueRow title={termTitle(d.coeff, d.rowDelta, i)} data={termRow(d.coeff, d.rowDelta)} />
+					{/each}
+					<ValueRow title={`= ${view.output.name}`} data={outRow} />
+				</div>
+			{:else}
+				<ValueRow title={`${view.op} 之后`} data={outRow} />
+			{/if}
 			{#if view.then}
 				<ValueRow title={`${view.then.op} 之后`} data={thenRow} />
 			{/if}
@@ -451,6 +472,9 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 					title={`${view.tail.op} 之后`}
 					data={view.tail.result.data?.[currentTailRow] ?? []}
 				/>
+			{/if}
+			{#if view.detailNote}
+				<div class="detail-note"><Emph text={view.detailNote} /></div>
 			{/if}
 		{/if}
 	</div>
@@ -679,6 +703,21 @@ import { transformCellSize, transformPhaseMs } from '$lib/core/steps';
 		border-radius: 0.4rem;
 		background: #fbfdff;
 		border: 1px dashed #cbd5e1;
+	}
+	.calc {
+		display: flex;
+		flex-direction: column;
+		gap: 0.15rem;
+		/* 占满整行：否则父级 flex-wrap 会把两行乘积并排放 */
+		width: 100%;
+	}
+	.detail-note {
+		margin-top: 0.25rem;
+		padding-top: 0.3rem;
+		border-top: 1px dashed #e2e8f0;
+		font-size: 0.62rem;
+		line-height: 1.45;
+		color: #475569;
 	}
 	.detail-title {
 		font-size: 0.68rem;

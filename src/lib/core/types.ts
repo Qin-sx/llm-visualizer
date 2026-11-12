@@ -63,7 +63,7 @@ export interface TensorViewBase {
 	 * **动画阶段**：同一 `row`、同一 `phase` 的 `parallel` / `sync` 视图共用一个动画单元；
 	 * 不同 `phase` 的并行视图**各自成单元**、按视图顺序先后播。
 	 *
-	 * 用于"同一行两条（或多条）链：链内先后、链间同步"的排布——如 gdn-qk：
+	 * 用于"同一行两条（或多条）链：链内先后、链间同步"的排布——如 gattn-kv：
 	 * Q/K 投影对（phase 0）先一起算，Q/K 的 RoPE 对（phase 1）再一起算，
 	 * 而 q 和 q_rope 依然横排相邻（同一行、同 `chain` 箭头相连）。
 	 *
@@ -124,6 +124,18 @@ export interface TensorViewBase {
 	 * 如组内加权平均那一步：`w ⊙ v` 的**第 c 列**算完，右边的 `v̄` 才出现第 c 个数。
 	 */
 	sync?: boolean;
+	/**
+	 * **显式单元名**：跨 `row` 也归入同一个动画单元。
+	 *
+	 * 动画单元本来按"同一 `row` + 同一 `phase`"切；但有时**布局**必须把这几个视图
+	 * 放在上下不同的行里（上面一整张矩阵、下面一排三个变换），而它们又必须
+	 * **逐行一一对上**（矩阵的滑窗框走到第 t 行时，下面那三个变换正好在算第 t 行）。
+	 * 这时给几个视图填同一个 `unit`，它们就成为一个单元、共用同一份进度。
+	 *
+	 * 单元内若有一个视图标了 `sync`，全单元的进度都**不再按工作量缩放**（即完全同步）；
+	 * 否则仍按 `parallel` 的反比缩放规则。`row` 只影响排版，不再影响分组。
+	 */
+	unit?: string;
 	/**
 	 * 占满整行（跨过 `step.tensors` 那个自动填充网格的所有列）。
 	 *
@@ -193,7 +205,8 @@ export interface RowView extends TensorViewBase {
 /** 小矩阵热力图（仅用于 ≤16×16 这类真正需要看整体形态的矩阵，如注意力矩阵） */
 export interface MatrixView extends TensorViewBase {
 	kind: 'matrix';
-	data: Mat;
+	/** `null` = 该格不是"数"（如卷积核那一行右侧的空位、尚未算出的格），渲染成空白 */
+	data: (number | null)[][];
 	/**
 	 * 矩阵**显示名**（画在矩阵上方，和 `transform` / `matmul` 的表头同款）。
 	 *
@@ -241,6 +254,17 @@ export interface MatrixView extends TensorViewBase {
 	highlightRows?: [number, number];
 	/** 框出这几列（和 `highlightRows` 配合：如 `[v | s]` 里"打分那几列"） */
 	highlightCols?: number[];
+
+	/**
+	 * 每行左侧的标签（如短卷积页的 `w` / `t0`…`t7`）——长度 = 行数，没有则不渲染。
+	 * 由 `MatrixGrid` 的 `rowLabels` 画：右对齐到矩阵左缘，当前 `highlightRow` 那行加粗。
+	 */
+	rowLabels?: string[];
+	/**
+	 * 每列上方的标签（如短卷积页的 `k_t` / `k_{t−1}` / … / `k̂`）——长度 = 列数，没有则不渲染。
+	 * 由 `MatrixGrid` 的 `colLabels` 画：按列居中、在矩阵正上方，整张图向上扩一行。
+	 */
+	colLabels?: string[];
 	/**
 	 * 配合 `animated` / `sync`：**参与动画单元拿共享进度，但数据全量显示、不逐格揭示**。
 	 *
@@ -306,6 +330,14 @@ export interface MatrixView extends TensorViewBase {
 	highlightRowGroups?: number[][];
 	/** 0..1：`highlightRowGroups` 的推进进度（通常 = 本视图的动画单元进度）。 */
 	highlightRowProgress?: number;
+	/**
+	 * `highlightRowGroups` 的取整方式。
+	 *
+	 * - `'ceil'`（缺省）：`⌈进度 × 组数⌉ − 1` —— "**这组才算完**"，所以进度 0 时还没有框；
+	 * - `'round'`：`round(进度 × 组数)` 再夹到 `[0, 组数−1]` —— "**正在进行的就是这一组**"，
+	 *   与 `transform` 逐行揭示的 `currentRow = round(p × rows)` 同式，两边能严格对齐。
+	 */
+	rowGroupMode?: 'ceil' | 'round';
 	/**
 	 * 真实模型里的形状——让 `matrix` 视图也能标出"真实 size 是多少、缩小了几倍"，
 	 * 和 `matmul` / `transform` / `mask` 的注释行对齐（缺省不标）。
@@ -378,7 +410,7 @@ export interface MatRef {
 	 * "真实尺寸"那行要不要**分段标注**——如 `[v | s]` 里"值占多少列、打分占多少列"。
 	 *
 	 * 为什么单独一个字段、不复用 `split`：`split` 的 label 带的是**缩放后**的列数（`'nope 3'`），
-	 * 而且它的比例**不一定等于真实比例**（MLA 的 nope/rope 缩放比是 3:2，真实是 448:64），
+	 * 而且它的比例**不一定等于真实比例**（MLA 的 nope/rope 缩放比是 3:2，R1 真实是 128:64），
 	 * 从 `split` 反推真实列数会算出 307.2 这种假数字。所以要标注真实分段尺寸时显式给出。
 	 */
 	realParts?: { label: string; cols: number }[];
@@ -593,6 +625,30 @@ export interface TransformView extends TensorViewBase {
 	};
 	/** 运算名，如 'softmax' */
 	op: string;
+	/**
+	 * 可选：detail 区里跟在"输入 / 之后"下面的**一行说明**（纯文本，可含 `$…$` 数学）。
+	 *
+	 * 用于"这个算子到底怎么算的、乘的是谁"讲不清的场合：如 kda-conv 的短卷积
+	 * ——detail 只给得出"输入那行 / 之后那行"，中间那步乘法得靠这句话讲。
+	 */
+	detailNote?: string;
+	/**
+	 * 可选：把这个逐元素算子的**每一项乘系数**摊开，detail 里逐行给数值（如短卷积的 4 个 tap）。
+	 *
+	 * 每项写清"系数 × 输入的第几行"：`rowDelta` 是相对当前行的偏移（0 = 当前行、−1 = 上一行），
+	 * 越界（t + rowDelta < 0）按 0 显示（即因果补零）。detail 于是变成
+	 *
+	 *   第 4 行：输入 … / 0.90 × q[t] … / 0.45 × q[t−1] … / = q̂ …
+	 *
+	 * 读者能拿这些乘积对到最后那一行——比只写"输入 / 之后"两行多讲了一步"乘了谁"。
+	 * 只对**逐元素**算子成立（每个输出元素 = 若干输入元素的线性组合），矩阵乘用 `then` 那套。
+	 */
+	detailTerms?: {
+		/** 这一项的系数（如卷积核里的 w_j） */
+		coeff: number;
+		/** 相对当前行的偏移：0 = 当前 token、−1 = 前一个 token … */
+		rowDelta: number;
+	}[];
 	/**
 	 * 运算名的 **KaTeX 数学版本**（可选）：给了它就用数学排版渲染运算名
 	 * （如 `\alpha_t=\exp(-\exp(A_{\log})\cdot\operatorname{softplus}(a_t+b_{\mathrm{dt}}))`），
@@ -1041,8 +1097,8 @@ export interface ModelConfigLike {
 	/** 滑动窗口大小：最近这么多个 token 用**精确** KV（真实 128） */
 	swa_window?: number;
 	/**
-	 * 逐层的压缩比，长度 = `num_layers`：`0` 纯 SWA、`4` CSA、`128` HCA。
-	 * 真实 V4-Flash 是 43 层，demo 用官方 4 层 parity harness 的结构。
+	 * 逐层的压缩比，长度 = `num_layers`：`0` 纯 SWA、`4` CSA、`128` HCA（真实值；
+	 * demo 按官方 4 层 parity harness 缩成 `0` / `2` / `4` 三档，数值**不能当真实压缩比读**）。
 	 */
 	compress_ratios?: number[];
 	/** RoPE 的底数（真实 10000） */
@@ -1100,6 +1156,20 @@ export interface ModelConfigLike {
 	gdn_v_head_dim?: number;
 	/** GQA：全局注意力层（`gattn`）的 KV 头数（真实 4；Q 头数用 `num_heads`，真实 24，6:1） */
 	num_key_value_heads?: number;
+
+	// GLM-5.3-Flash 混合注意力（KDA 3 : DSA 1）需要的字段，可选
+	/** KDA（Kimi Delta Attention 线性注意力）的头数——与 GDN 不同，KDA 的 V 头数 = QK 头数（真实 64） */
+	kda_heads?: number;
+	/** KDA 每头维度：状态**行**（key 维），也是逐通道 α 的长度（真实 128） */
+	kda_head_dim?: number;
+	/** KDA 每头值维度：状态**列**（真实 128，与 head_dim 相同） */
+	kda_v_head_dim?: number;
+	/** 门的对数下限 `gate_lower_bound`（真实 −5：每步至少保留 e^−5 ≈ 0.67% 的旧信息） */
+	kda_gate_lower_bound?: number;
+	/** 短卷积核宽度 `short_conv_kernel_size`（真实 4）——线性层唯一的位置信息来源 */
+	kda_short_conv_kernel_size?: number;
+	/** 层型表：`'kda'`（线性）/ `'glm-dsa'`（稀疏全局），长度 = num_layers；缺省由 `attnByLayer` 决定 */
+	layer_types?: ('kda' | 'glm-dsa')[];
 
 	// Engram（DeepSeek V4.1 的 n-gram 哈希记忆）需要的字段，可选
 	/** 挂 engram 的层（真实 `[1, 14]`，都在编码器段）；空 = 无 engram */

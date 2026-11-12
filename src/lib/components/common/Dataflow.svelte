@@ -41,7 +41,15 @@
 			e.enter === 'bottom'
 				? { x: x(b.col) + NODE_W / 2, y: y(b.row) + NODE_H }
 				: { x: x(b.col), y: cy(b) };
-		const mid = to.x - (e.routeOffset ?? GAP_X / 2);
+		/*
+		 * 竖段一律落在**目标列的左间隙**里（这样线不会穿过目标节点）；
+		 * 但如果源就在目标同一列（如 g → S，S 正上方就是门控），左间隙会被源节点自己占住，
+		 * 于是改走目标**右侧**的间隙，避免竖段从节点内部穿过去。
+		 */
+		const mid =
+			a.col < b.col
+				? x(b.col) - (e.routeOffset ?? GAP_X / 2)
+				: right(b) + (e.routeOffset ?? GAP_X / 2);
 		return { from, to, mid };
 	}
 

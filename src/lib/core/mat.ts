@@ -140,6 +140,23 @@ export function ropeApply(v: Vec, pos: number, theta = 10000): Vec {
 }
 
 /** 逐行做 RoPE：第 i 行 = 第 i 个位置 */
+/**
+ * 因果短卷积（depthwise，逐通道）：`w` 是 4 个 tap，第 t 行只能看 t、t−1、t−2、t−3。
+ *
+ * 线性注意力里用它把相邻几个 token 混一遍（`t−j < 0` 按 0 补），
+ * 使写进状态的历史带一点局部顺序——注意 `w` 本身是**训练学到的参数**，不是这里算出来的。
+ */
+export function causalConv(x: Mat, w: Vec): Mat {
+	const k = w.length;
+	return x.map((row, t) =>
+		row.map((_, c) => {
+			let sum = 0;
+			for (let j = 0; j < k; j++) if (t - j >= 0) sum += w[j] * x[t - j][c];
+			return sum;
+		})
+	);
+}
+
 export function rope(m: Mat, theta = 10000): Mat {
 	return m.map((row, i) => ropeApply(row, i, theta));
 }

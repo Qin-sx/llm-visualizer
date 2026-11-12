@@ -28,14 +28,29 @@ export function isAnimatable(t: TensorView): boolean {
  *   - **同一行**且标了 `parallel`（并行分支）或 `sync`（必须同步）的视图算**一个**单元
  *     → 一起播；区别在 `progressOf` 里（`parallel` 按工作量反比缩放、`sync` 用同一个进度）；
  *   - **同一行但 `phase` 不同**的并行视图**各自成单元**——"同行多条链"时链间同步、
- *     链内先后（如 gdn-qk 的 Q/K 投影对 phase 0 → Q/K RoPE 对 phase 1）；
+ *     链内先后（如 gattn-kv 的 K/V 投影对 phase 0 → K 的 RoPE phase 1）；
+ *   - 标了 `unit` 的视图**跨行**并入同名单元——布局要分上下、动画要一一对上时用
+ *     （如 kda-conv：上面滑窗矩阵、下面三个逐行竖式，都填 `unit: 'conv'`）；
  *   - 其余视图各自一个单元 → 按等分依次播。
  */
 export function animationUnits(step: Step): TensorView[][] {
 	const units: TensorView[][] = [];
 	const byRow = new Map<string, TensorView[]>();
+	const byUnit = new Map<string, TensorView[]>();
 	for (const t of step.tensors) {
 		if (!isAnimatable(t)) continue;
+		// 显式单元名优先：跨 row 也归入同一单元（排版与动画解耦）
+		if (t.unit) {
+			const shared = byUnit.get(t.unit);
+			if (shared) {
+				shared.push(t);
+				continue;
+			}
+			const group = [t];
+			byUnit.set(t.unit, group);
+			units.push(group);
+			continue;
+		}
 		if (t.row !== undefined && (t.parallel || t.sync)) {
 			// 分组键 = 行 + 动画阶段：同 (row, phase) 的并行视图同单元，跨 phase 分开
 			const key = `${t.row}|${t.phase ?? 0}`;

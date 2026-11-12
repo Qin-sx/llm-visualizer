@@ -148,8 +148,7 @@
 			const idx = result.steps.findIndex((s) => s.id === pendingSeek);
 			pendingSeek = null; // 找不到就作废：留着会在下一次无关重建时莫名其妙跳一步
 			if (idx >= 0) {
-				player?.seekStep(idx);
-				player?.play();
+				player?.playStep(idx);
 				following = true;
 			}
 		}
@@ -238,10 +237,27 @@
 	/** 动画区高度 = 视口 − 图块 − 留白；定死它、内部滚动，动画就不会被图盖住 */
 	const paneH = $derived(vh && mapH ? Math.max(280, vh - mapH - 32) : null);
 
-	/** 当前步骤落在哪块面板里（没有就 null，取景框滚回顶部） */
-	const activePanel = $derived(
-		poster.panels.find((p) => p.cards.some((c) => c.picks?.includes(currentStepId)))?.id ?? null
-	);
+	/**
+	 * 当前步骤落在哪块面板里（没有就 null，取景框滚回顶部）。
+	 *
+	 * 不能简单地 `find` 第一块命中的面板：mHC 面板里那张「注意力」卡片为了能跳进
+	 * 子层动画，把**所有**注意力步骤都列进了 picks，于是任何注意力步骤都同时"属于"
+	 * mHC 面板，而 mHC 排在前面。
+	 * 改成挑**最具体**的那块：命中的卡片 picks 越窄越优先，同样窄时看它排在第几位
+	 * （子层面板的第一张卡通常就精确指这一步）。
+	 */
+	const activePanel = $derived.by(() => {
+		let best: { id: string; score: number } | null = null;
+		for (const p of poster.panels) {
+			for (const c of p.cards) {
+				const k = c.picks?.indexOf(currentStepId) ?? -1;
+				if (k < 0) continue;
+				const score = (c.picks?.length ?? 0) * 1000 + k;
+				if (!best || score < best.score) best = { id: p.id, score };
+			}
+		}
+		return best?.id ?? null;
+	});
 
 	/**
 	 * 步骤 id → 它属于哪个「展示阶段」，用作兜底。
@@ -279,8 +295,7 @@
 		 * 逐渐显形的，停在第 0 帧就是一片空白。所以紧接着 play：点一下框 = "从这一步
 		 * 放给我看"（和扩散模型页点开分段后自动播的做法一致）。
 		 */
-		player?.seekStep(i);
-		player?.play();
+		player?.playStep(i);
 		// 点框 = "我要看这一步"：进/留在取景框模式，海报吸顶、动画在下面定高区里播
 		following = true;
 	}
@@ -400,13 +415,37 @@
 					>
 						<span class="num">{l + 1}</span>
 						<span class="tag">{model.layerLabels[l]}</span>
+						<!-- 逐层固定的模型：tag 是注意力类型，FFN 类型（dense / MoE）另起一行 -->
+						{#if model.attnChoices.length === 0}
+							<span class="kind">{layerKind(model.cfg, l) === 'moe' ? 'MoE' : 'dense'}</span>
+						{/if}
 					</button>
 				{/each}
+				<!-- 重复结构：只列一个周期，后面的用 ×N 省略（层与层不一样的模型不标，逐层全列） -->
+				{#if model.layerRepeat}
+					<span class="layer-repeat" title={model.layerRepeat.note ?? ''}>
+						{#if model.layerRepeat.unit === '周期'}
+							× {model.layerRepeat.times} 周期{model.layerRepeat.tail ?? ''}
+						{:else}
+							真实 {model.layerRepeat.times} 层
+						{/if}
+					</span>
+				{/if}
 			</div>
 			<!-- 注意力逐层固定的模型（V4）没有"选插件"的下拉，标签本身就是"这一层用什么" -->
 			<span class="legend">
-				标签 = 这一层的{model.attnChoices.length > 1 ? 'FFN 类型' : '注意力类型'}
+				{model.attnChoices.length > 1
+					? '标签 = 这一层的 FFN 类型'
+					: '上 = 这一层的注意力类型，下 = FFN 类型（dense / MoE）'}
+				{#if model.layerRepeat?.unit === '周期'}
+					；× N 周期 = 后面同一结构重复，已省略
+				{:else if model.layerRepeat}
+					；这里是节选，真实层数见右
+				{/if}
 			</span>
+			{#if model.layerRepeat?.note}
+				<span class="legend note">{model.layerRepeat.note}</span>
+			{/if}
 		</div>
 
 		<div class="layers">
@@ -514,9 +553,9 @@
 
 <style>
 	main {
-		max-width: 1180px;
+		max-width: 1360px;
 		margin: 0 auto;
-		padding: 1.5rem 1.25rem 6rem;
+		padding: 1.5rem 0.75rem 6rem;
 		display: flex;
 		flex-direction: column;
 		gap: 1rem;
@@ -635,6 +674,28 @@
 		outline: 2px solid #4f46e5;
 		outline-offset: 1px;
 		font-weight: 700;
+	}
+	.layer-chip .kind {
+		font-size: 0.5rem;
+		font-weight: 600;
+		letter-spacing: 0.02em;
+		opacity: 0.62;
+	}
+	/* 重复结构标注：跟在最后一个 chip 后面，`× 11 周期` */
+	.legend.note {
+		color: #0f766e;
+	}
+	.layer-repeat {
+		display: flex;
+		align-items: center;
+		font-size: 0.62rem;
+		font-weight: 700;
+		color: #0f766e;
+		letter-spacing: 0.02em;
+		padding: 0 0.35rem;
+		border-left: 2px dashed #5eead4;
+		margin-left: 0.2rem;
+		white-space: nowrap;
 	}
 	/* 层分段标注（V4.1 的编码器 / 解码器）：细竖线 + 小字，插在 chip 之间 */
 	.layer-seg {

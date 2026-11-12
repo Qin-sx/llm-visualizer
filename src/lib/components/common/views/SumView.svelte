@@ -377,6 +377,10 @@
 		align-items: flex-start;
 		gap: 1rem;
 		flex-wrap: wrap;
+		/* 明细不该撑宽整列：宽度按"整块矩阵"算，明细只负责在可用宽度里换行 */
+		width: 0;
+		min-width: 100%;
+		box-sizing: border-box;
 		padding: 0.5rem 0.6rem;
 		border-radius: 0.4rem;
 		background: #fbfdff;

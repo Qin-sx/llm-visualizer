@@ -571,8 +571,8 @@ function csa2CompressSteps(
 	const dr = cfg.qk_rope_head_dim ?? 0;
 	const nE = trace.nE;
 	const compress = trace.compress!;
-	// Full 层是 V4.1 的源层：压缩支路 + indexer 实线（提示换 CSA2 口径）
-	const variant: V4Variant = 'v41-full';
+	// 源层：ratio-2 走 gate+池化（v41-full），ratio-1 是 CED 直投全局 KV（v41-ced，没有压缩支路）
+	const variant: V4Variant = plan.ratio === 1 ? 'v41-ced' : 'v41-full';
 	const flow = (active: string[]) => v4Diagram(variant, active);
 
 	if (plan.ratio === 1) {
@@ -793,7 +793,8 @@ function csa2IndexerSteps(trace: Csa2Trace, w: Csa2Weights, cfg: ModelConfigLike
 	const kNorm: Mat = kRaw.map(rmsNormRow);
 	// Full 层是 V4.1 的源层：压缩支路 + indexer 实线（与 V4 的 csa 同构，提示换 CSA2 口径）
 	// Full 层：压缩支路实线 + indexer 实线（源层）；Reindex 层：压缩支路淡显（复用）、indexer 实线（池内重打分）
-	const variant: V4Variant = plan.role === 'reindex' ? 'v41-reindex' : 'v41-full';
+	const variant: V4Variant =
+		plan.role === 'reindex' ? 'v41-reindex' : plan.ratio === 1 ? 'v41-ced' : 'v41-full';
 	const srcAction = plan.kvSrc >= 0 ? (cfg.compress_ratios?.[plan.kvSrc] ?? 0) > 1 ? '压缩' : '投影' : undefined;
 	const flow = (active: string[]) =>
 		v4Diagram(variant, active, plan.role === 'reindex' ? plan.kvSrc : undefined, plan.role === 'reindex' ? srcAction : undefined);
@@ -1240,7 +1241,9 @@ export function csa2Steps(trace: Csa2Trace, ctx: LayerCtx): Step[] {
 			? { variant: 'v41-reuse', src: plan.kvSrc, srcAction }
 			: plan.role === 'reindex'
 				? { variant: 'v41-reindex', src: plan.kvSrc, srcAction }
-				: { variant: 'v41-full' }
+				: plan.ratio === 1
+					? { variant: 'v41-ced' }
+					: { variant: 'v41-full' }
 	) as { variant: V4Variant; src?: number; srcAction?: string };
 	const steps: Step[] = [
 		...hybridHeadSteps(trace, w.base, cfg, hplan, prefix, diagramRole),

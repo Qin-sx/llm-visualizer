@@ -1,5 +1,6 @@
 /**
- * 压缩稀疏注意力（CSA，`compress_ratio = 4`）——DeepSeek V4 里最复杂的那类层。
+ * 压缩稀疏注意力（CSA）——DeepSeek V4 里最复杂的那类层。
+ * 真实配置里这一档是 `compress_ratio = 4`，本仓库的 4 层演示把它缩成 2。
  *
  * 它在纯滑窗之上加两样东西：
  *   1. **4 倍压缩历史**：每 4 个 token 用可学习的加权平均压成 1 条 KV，
@@ -39,7 +40,7 @@ export const csa: SemanticsSpec<HybridTrace> = {
 	id: 'csa',
 	slot: 'attention',
 	name: '压缩稀疏注意力 (CSA)',
-	desc: '滑窗 + 4 倍压缩历史 + indexer 稀疏检索：压缩 KV 由可学习的加权平均得到（重叠窗口让组边界渐变），indexer 每个 query 只挑 top-k 条压缩条目进注意力。',
+	desc: '滑窗 + 4 倍压缩历史（演示缩成 2 倍）+ indexer 稀疏检索：压缩 KV 由可学习的加权平均得到（重叠窗口让组边界渐变），indexer 每个 query 只挑 top-k 条压缩条目进注意力。',
 	formula:
 		'\\text{CSA}=\\underbrace{\\text{SWA}}_{\\text{最近 }W\\text{ 个精确 KV}}+\\underbrace{\\text{compress}_{4}+\\text{top-}k}_{\\text{远处压缩历史}}',
 	defaultDepth: 'L2',

@@ -98,6 +98,8 @@
 			highlightCell={view.highlight ?? null}
 			highlightRows={view.highlightRows}
 			highlightCols={view.highlightCols}
+			rowLabels={view.rowLabels}
+			colLabels={view.colLabels}
 			reveal={view.animated && !view.noReveal ? progress : undefined}
 			revealOrder={view.revealOrder}
 			revealGroup={view.revealGroup}
@@ -111,6 +113,7 @@
 			highlightColRatio={view.highlightColRatio}
 			highlightColSteps={view.highlightColSteps}
 			highlightRowGroups={view.highlightRowGroups}
+			rowGroupMode={view.rowGroupMode}
 			highlightRowProgress={view.animated ? progress : undefined}
 			scanRows={scanRows}
 		/>
@@ -186,6 +189,13 @@
 		gap: 0.35rem;
 		padding: 0 0.3rem;
 		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+		/* 窄矩阵（如 [16 × 4] 快照栈）的表头比格子宽：让尺寸整体折到下一行，
+		   而不是把 "[16 × 4]" 拆成 "…[16 ×" / "4]" 两半 */
+		flex-wrap: wrap;
+		row-gap: 0.1rem;
+	}
+	.matrix-head .sz {
+		white-space: nowrap;
 	}
 	.matrix-head .nm {
 		font-size: 0.78rem;
@@ -195,6 +205,7 @@
 	.matrix-head .sz {
 		font-size: 0.66rem;
 		color: #4f46e5;
+		white-space: nowrap;
 	}
 	/* 真实尺寸行 / 来源注解行——和 mask / sum / matmul 的 `.real` / `.src` 同款，
 	   顶边对齐靠"没有内容也渲染一个不换行空格占位"保证 */
@@ -203,6 +214,8 @@
 		font-size: 0.58rem;
 		color: #94a3b8;
 		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+		/* 真实尺寸串很长，整体换行而不是断在数字中间 */
+		white-space: nowrap;
 	}
 	.src {
 		padding: 0 0.3rem;

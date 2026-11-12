@@ -34,10 +34,12 @@
 		highlightColSteps,
 		highlightRowGroups,
 		highlightRowProgress,
+		rowGroupMode = 'ceil',
 		busyCol: busyColProp,
 		busyRows,
 		scanRows,
 		rowLabels,
+		colLabels,
 		rowLabelParts,
 		rowLabelPartHighlight,
 		highlightBox,
@@ -49,6 +51,11 @@
 		showValues?: boolean;
 		/** 每行的左侧标签（如 engram 规范化页的 token 单词）；长度 = 行数，没有则不渲染 */
 		rowLabels?: string[];
+		/**
+		 * 每列上方的标签（如短卷积页的 `k_t` / `k_{t−1}` …）——长度 = 列数，没有则不渲染。
+		 * 画在矩阵正上方、按列居中；整张图向上扩展 `topH`，格子坐标不动。
+		 */
+		colLabels?: string[];
 		/**
 		 * 每行的左侧标签**分段**（如 engram 查表页 e 左侧的 k₃ / k₄ 两个 id）——
 		 * 给了它优先于 `rowLabels`；段与段之间空一格、整行右对齐到矩阵左缘。
@@ -173,6 +180,11 @@
 		/** 0..1：`highlightRowGroups` 的推进进度。 */
 		highlightRowProgress?: number;
 		/**
+		 * 取整方式：`'ceil'`（缺省）= ⌈p·n⌉−1（"这组才算完"）；
+		 * `'round'` = round(p·n)（"正在算的就是这组"，与 `transform` 的 `currentRow` 同式）。
+		 */
+		rowGroupMode?: 'ceil' | 'round';
+		/**
 		 * 正在累加的那一列（整列加淡底）。
 		 *
 		 * 不传就按 `reveal` + `revealOrder` 自己推（`matrix` 视图走这条路）；
@@ -271,10 +283,15 @@
 			? -1
 			: highlightRowProgress === undefined
 				? -1
-				: Math.min(
-						highlightRowGroups.length - 1,
-						Math.max(0, Math.ceil(highlightRowProgress * highlightRowGroups.length - 1e-9) - 1)
-					)
+				: rowGroupMode === 'round'
+					? Math.min(
+							highlightRowGroups.length - 1,
+							Math.max(0, Math.round(highlightRowProgress * highlightRowGroups.length))
+						)
+					: Math.min(
+							highlightRowGroups.length - 1,
+							Math.max(0, Math.ceil(highlightRowProgress * highlightRowGroups.length - 1e-9) - 1)
+						)
 	);
 	/**
 	 * 已经揭示了几格。
@@ -366,6 +383,9 @@
 				: 0
 	);
 
+	/** 列标题占的高度：有 `colLabels` 时整张图向上扩这么多，格子坐标不变 */
+	const topH = $derived(colLabels?.length ? 15 : 0);
+
 	const fill = (v: number | null) => cellColor(v, maxAbs);
 	const textColor = (v: number | null) => cellTextColor(v, maxAbs);
 	const fmt = fmtCell;
@@ -373,11 +393,30 @@
 
 <svg
 	width={w + labelW}
-	height={h}
-	viewBox={labelW ? `${-labelW} 0 ${w + labelW} ${h}` : undefined}
+	height={h + topH}
+	viewBox={labelW || topH ? `${-labelW} ${-topH} ${w + labelW} ${h + topH}` : undefined}
 	class="block"
 	class:clickable={!!onCellClick}
 >
+	<!-- 列标题：画在矩阵正上方、按列居中（viewBox 向上扩 topH，格子坐标不动） -->
+	{#if colLabels?.length}
+		{#each colLabels.slice(0, cols) as lb, j (j)}
+			{@const hl = highlightCol === j}
+			<text
+				x={j * cellSize + cellSize / 2}
+				y={-5}
+				text-anchor="middle"
+				dominant-baseline="auto"
+				font-size={cellSize <= 24 ? 8.5 : 10}
+				fill={hl ? '#b45309' : '#64748b'}
+				font-weight={hl ? 700 : undefined}
+				font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+				data-col-label="1"
+			>{lb}</text
+			>
+		{/each}
+	{/if}
+
 	<!-- 行左侧标签：viewBox 向左扩展，格子坐标不动；标签右对齐到矩阵左缘 8px。
 	     rowLabelParts = 每行多个标签段（如 e₃|e₄ 左侧的 k₃ / k₄ 两个 id），段右对齐，
 	     rowLabelPartHighlight 指定的段（正在查的那个 id）琥珀加粗 -->
