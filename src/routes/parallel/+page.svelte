@@ -2,6 +2,9 @@
 	import { onMount, untrack } from 'svelte';
 	import TopNav from '$lib/components/common/TopNav.svelte';
 	import PlayerBar from '$lib/components/common/Player.svelte';
+	import Poster from '$lib/components/common/Poster.svelte';
+	import { allNodes } from '$lib/arch/layout';
+	import { buildParallelPoster } from '$lib/arch/posters/parallel';
 	import MoeFlowCanvas from '$lib/components/parallel/MoeFlowCanvas.svelte';
 	import AttentionFlowCanvas from '$lib/components/parallel/AttentionFlowCanvas.svelte';
 	import { PARALLEL_CFG, TP_CHOICES, type TpSize } from '$lib/parallel/config';
@@ -13,15 +16,20 @@
 		type AttentionPhaseId,
 		type MoePhaseId,
 		type ParallelCursor,
-		type ParallelKind
+		type ParallelKind,
+		type ParallelPhaseId
 	} from '$lib/parallel/program';
 	import { createParallelPlayer, type ParallelPlayer } from '$lib/parallel/player';
 
 	/**
 	 * 并行机制：Attention / MoE 的 TP 切分。
 	 *
-	 * 两个机制各自**一张画布**：所有步骤都画在同一页里，底部播放条按阶段推进，
-	 * 画布只改变各矩阵的揭示进度。宽度不够时横向滚动，不换行。
+	 * 上面一张**总图**，按 Megatron-LM 的画法：左边虚框是列并行（切权重，
+	 * 每卡算一份），右边虚框是行并行（部分和相加）。图上每个框都挂着播放器的阶段 id，
+	 * 播到哪一步，两张卡上对应的框就一起亮——图是"跟着讲"的，不是第二个入口。
+	 *
+	 * 下面才是**画布**：所有步骤都画在同一页里，底部播放条按阶段推进，画布只改变
+	 * 各矩阵的揭示进度；宽度不够时横向滚动，不换行。
 	 */
 	const cfg = PARALLEL_CFG;
 
@@ -92,6 +100,51 @@
 			? 'TP=1：没有通信'
 			: phase.hint
 	);
+
+	// ── 总图（arch poster）＋ 动画联动 ───────────────────────────
+	/** 图跟着 kind / tp 重建：TP 度变了，lane 数就变了 */
+	const poster = $derived(buildParallelPoster({ kind, tp, cfg }));
+
+	/** 当前阶段代表的框：同一阶段在所有 lane 上的框会**一起**亮 */
+	const litIds = $derived(
+		allNodes(poster)
+			.filter((n) => n.picks?.includes(phase.id))
+			.map((n) => n.id)
+	);
+
+	/** 动画卡：点图上的框之后，把它滚进视野（图在上、动画在下，一屏放不下） */
+	let stageEl = $state<HTMLElement>();
+	let chartEl = $state<HTMLElement>();
+	let flash = $state(false);
+	let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * 图 → 动画：点流程图上的任一框，播放器跳到那一段并继续往下播。
+	 * 图自己在上半屏、动画在下半屏，所以顺手把动画滚进来；已经在视野里就不动。
+	 */
+	function pickPhase(id: string) {
+		const target = program.phases.find((x) => x.id === id);
+		if (!target) return;
+		player?.seekPhase(target.id);
+		player?.play();
+		flash = true;
+		clearTimeout(flashTimer);
+		flashTimer = setTimeout(() => (flash = false), 900);
+		const el = stageEl;
+		if (!el) return;
+		const r = el.getBoundingClientRect();
+		if (r.top < 0 || r.bottom > window.innerHeight - 96) {
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		}
+	}
+
+	const posterCaption = $derived(
+		'左边虚框 = 列并行：每张卡只拿到自己那一列权重，算出一个部分结果；右边虚框 = 行并行：' +
+			'各卡再乘自己的行块，最后 g = all-reduce 把部分和加起来。' +
+			`点任意框 → 下面的动画跳到那一步并继续播；反过来播放到哪一步，对应的框就亮。${
+				tp === 1 ? 'TP=1 时没有通信，g 只是个恒等。' : '所以结果与单卡逐位相同。'
+			}`
+	);
 </script>
 
 <svelte:head>
@@ -149,10 +202,24 @@
 		<button class="ghost" onclick={() => player?.restart()}>↺ 从头开始</button>
 	</section>
 
-	<section class="card stage">
+	<!--
+		总图：每个框挂着 `ParallelPhase.id`，
+		播放到那一步图上就亮；点框则反过来把播放器跳到那一步——图是索引，动画是正文。
+	-->
+	<section class="chart" bind:this={chartEl}>
+		<Poster spec={poster} lit={litIds} onpick={pickPhase} badge={false} caption={posterCaption} />
+	</section>
+
+	<section class="card stage" class:flash bind:this={stageEl}>
 		<div class="card-head">
-			<h2>{kind === 'moe' ? 'MoE TP 全流程' : 'Attention TP 全流程'}</h2>
+			<h2>动画 · {kind === 'moe' ? 'MoE TP' : 'Attention TP'}</h2>
 			<span class="sub">{phase.title} · {phaseHint}</span>
+			<span class="spacer"></span>
+			<button
+				class="ghost replay"
+				onclick={() => chartEl?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+				>↑ 回到总图</button
+			>
 			<button class="ghost replay" onclick={() => player?.restart()}>↺ 重播全流程</button>
 		</div>
 		<div class="progress"><div class="fill" style={`width:${p * 100}%`}></div></div>
@@ -333,11 +400,34 @@
 	.spacer {
 		flex: 1;
 	}
+	/* 总图：与模型页同一套盒子（白底 + 边框），poster 自己再画一层画布 */
+	.chart {
+		background: #ffffff;
+		border: 1px solid #e2e8f0;
+		border-radius: 0.7rem;
+		padding: 0.75rem 0.85rem 0.5rem;
+	}
 	.card {
 		background: #fff;
 		border: 1px solid #e2e8f0;
 		border-radius: 0.7rem;
 		padding: 0.85rem 0.95rem;
+	}
+	/* 点图跳过来时卡片自己闪一下，免得"跳了但没注意" */
+	.stage {
+		scroll-margin-top: 0.75rem;
+	}
+	.stage.flash {
+		animation: landed 0.9s ease-out;
+	}
+	@keyframes landed {
+		0% {
+			box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.35);
+			border-color: #818cf8;
+		}
+		100% {
+			box-shadow: 0 0 0 0 rgba(79, 70, 229, 0);
+		}
 	}
 	.card-head {
 		display: flex;
