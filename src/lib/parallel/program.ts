@@ -13,7 +13,7 @@ import { headsPerRank, moeInterPerRank } from './config';
 import type { AttnTpTrace } from './attention-tp';
 import { busiestExpert, type MoeTpTrace } from './moe-tp';
 
-export type ParallelKind = 'attention' | 'moe';
+export type ParallelKind = 'attention' | 'moe' | 'pcp' | 'dcp';
 
 export type AttentionPhaseId =
 	| 'shard'
@@ -32,7 +32,22 @@ export type MoePhaseId =
 	| 'moe-all-reduce'
 	| 'moe-combine';
 
-export type ParallelPhaseId = AttentionPhaseId | MoePhaseId;
+/** 上下文并行（CP）：预填充用 zigzag 切 token，解码按位置分条 KV */
+export type CpPhaseId =
+	| 'pcp-split'
+	| 'pcp-qkv'
+	| 'pcp-gather'
+	| 'pcp-attn'
+	| 'pcp-out'
+	| 'pcp-handoff'
+	| 'dcp-layout'
+	| 'dcp-q'
+	| 'dcp-attn'
+	| 'dcp-a2a'
+	| 'dcp-merge'
+	| 'dcp-next';
+
+export type ParallelPhaseId = AttentionPhaseId | MoePhaseId | CpPhaseId;
 
 export interface ParallelPhase {
 	id: ParallelPhaseId;
@@ -45,7 +60,8 @@ export interface ParallelPhase {
 
 export interface ParallelProgram {
 	kind: ParallelKind;
-	tp: TpSize;
+	/** TP 度（TP 页）或 CP 度（CP 页）：两者只会有一个有意义 */
+	tp: number;
 	phases: ParallelPhase[];
 	totalMs: number;
 }

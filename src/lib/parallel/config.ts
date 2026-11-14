@@ -42,6 +42,16 @@ export const PARALLEL_CFG: ParallelCfg = {
 	seed: 42
 };
 
+/**
+ * 上下文并行（CP）的配置：prompt 更长，才能看出"切 token"的效果。
+ * `seq_len = 8`：CP=2 时每块 2 个 token（2C=4 块），CP=4 时每块 1 个 token。
+ */
+export const CP_CFG: ParallelCfg = { ...PARALLEL_CFG, seq_len: 8 };
+
+/** CP 档位：2 或 4 */
+export const CP_CHOICES = [2, 4] as const;
+export type CpSizeChoice = (typeof CP_CHOICES)[number];
+
 /** TP 档位：必须能整除头数与专家中间维（d_model=4 → attention 最多切到 2） */
 export const TP_CHOICES = [1, 2] as const;
 export type TpSize = (typeof TP_CHOICES)[number];
