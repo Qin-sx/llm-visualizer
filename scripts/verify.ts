@@ -42,6 +42,7 @@ import { DIFFUSION_MODELS } from '../src/lib/diffusion';
 import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
 import { buildLlmPoster } from '../src/lib/arch/posters/llm';
 import { buildParallelPoster } from '../src/lib/arch/posters/parallel';
+import { buildCpPoster } from '../src/lib/arch/posters/cp';
 import {
 	animationUnits,
 	progressOf,
@@ -76,7 +77,15 @@ import type { GlmDsaTrace, GlmDsaWeights } from '../src/lib/slots/attention/glm-
 import type { KdaTrace, KdaWeights } from '../src/lib/slots/attention/kda';
 import type { Step, MatRef } from '../src/lib/core/types';
 import type { MoeTrace, MoeWeights } from '../src/lib/slots/ffn-moe/deepseek-moe';
-import { PARALLEL_CFG, TP_CHOICES, headsPerRank, moeInterPerRank } from '../src/lib/parallel/config';
+import {
+	CP_CFG,
+	CP_CHOICES,
+	PARALLEL_CFG,
+	TP_CHOICES,
+	headsPerRank,
+	moeInterPerRank
+} from '../src/lib/parallel/config';
+import { CP_PHASES, buildCpProgram, buildDecodeCp, buildPrefillCp } from '../src/lib/parallel/cp';
 import {
 	attnParams,
 	attnParamsFull,
@@ -5107,6 +5116,209 @@ for (const kind of ['attention', 'moe'] as const) {
 	}
 }
 
+
+console.log('\n[上下文并行：PCP 切 token / DCP 切 KV 位置]');
+/*
+ * CP 和 TP 最容易讲混的地方是"切完之后要不要 all-reduce"：
+ *   - TP 切权重，每卡算的是**同一个和的一部分** → 结尾必须 all-reduce；
+ *   - PCP 切 token，每卡算的是**不同的输出行** → 结尾不需要 all-reduce，只要 K/V all-gather；
+ *   - DCP 切 KV 位置，每卡只看到一部分 key（softmax 不完整）→ 留 partial O + LSE，一次 a2a 精确合并。
+ * 所以这里既查图（几何 / 连线 / picks 覆盖阶段），也查数（分片合并是否与全量逐位相同）。
+ */
+{
+	const SEQ = CP_CFG.seq_len;
+	const allPos = Array.from({ length: SEQ }, (_, i) => i);
+
+	const CASES = [
+		{ kind: 'pcp' as const, strategy: 'zigzag' as const },
+		{ kind: 'pcp' as const, strategy: 'interleave' as const },
+		{ kind: 'dcp' as const, strategy: 'zigzag' as const }
+	];
+	for (const { kind, strategy } of CASES) {
+		for (const cp of CP_CHOICES) {
+			const tag =
+				kind === 'pcp' ? `CP图·pcp/${strategy} CP=${cp}` : `CP图·dcp CP=${cp}`;
+			const spec = buildCpPoster({ kind, cp, cfg: CP_CFG, strategy });
+			const prog = buildCpProgram(kind, cp, CP_CFG, strategy);
+			const nodes = allNodes(spec);
+			const byId = nodeIndex(spec);
+
+			// 1) 画布、id、越界
+			assert(spec.width > 0 && spec.height > 0, `${tag}：画布 ${spec.width}×${spec.height}`);
+			const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+			assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+			for (const n of nodes)
+				assert(
+					n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height,
+					`${tag}：框 ${n.id} 在画布内（${n.x},${n.y} ${n.w}×${n.h} / ${spec.width}×${spec.height}）`
+				);
+			for (const g of spec.groups)
+				assert(
+					g.x >= 0 && g.y >= 0 && g.x + g.w <= spec.width && g.y + g.h <= spec.height,
+					`${tag}：分组 ${g.id} 在画布内`
+				);
+
+			// 2) 两两不重叠
+			for (let i = 0; i < spec.nodes.length; i++)
+				for (let j = i + 1; j < spec.nodes.length; j++)
+					assert(
+						!overlaps(spec.nodes[i], spec.nodes[j], 0),
+						`${tag}：${spec.nodes[i].id} 与 ${spec.nodes[j].id} 不重叠`
+					);
+
+			// 3) 文字放得下
+			const tooWide = nodes
+				.filter((n) => textWidth(n.title, n.fontSize ?? 15.5) > n.w - 16)
+				.map((n) => n.id);
+			assert(tooWide.length === 0, `${tag}：标题都放得下${tooWide.length ? '（溢出：' + tooWide.join(', ') + '）' : ''}`);
+
+			// 4) 连线端点落在框边、折点不穿框
+			const onEdge = (pt: [number, number]) => {
+				const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+				return nodes.some((r) => {
+					const [x, y] = pt;
+					const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+					const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+					return (
+						((near(x, r.x) || near(x, r.x + r.w)) && inY) ||
+						((near(y, r.y) || near(y, r.y + r.h)) && inX)
+					);
+				});
+			};
+			for (const [i, e] of spec.edges.entries()) {
+				const pts = edgePoints(e, byId);
+				const name = e.from && e.to ? `${e.from}→${e.to}` : `#${i}`;
+				assert(pts.length >= 2, `${tag}：连线 ${name} 至少 2 个点`);
+				assert(onEdge(pts[0]), `${tag}：连线 ${name} 起点接在框边（${pts[0].join(',')}）`);
+				assert(
+					onEdge(pts[pts.length - 1]),
+					`${tag}：连线 ${name} 终点接在框边（${pts[pts.length - 1].join(',')}）`
+				);
+				for (const pt of pts.slice(1, -1)) {
+					const hit = nodes.find(
+						(r) => pt[0] > r.x + 1 && pt[0] < r.x + r.w - 1 && pt[1] > r.y + 1 && pt[1] < r.y + r.h - 1
+					);
+					assert(!hit, `${tag}：连线 ${name} 的折点 ${pt.join(',')} 不落在 ${hit?.id} 里`);
+				}
+			}
+
+			// 5) picks 指向真实阶段，且每个阶段都有框能点亮
+			const phaseIds = new Set(prog.phases.map((p) => p.id));
+			assert(
+				prog.phases.map((p) => p.id).join() === CP_PHASES[kind].join(),
+				`${tag}：阶段表与 CP_PHASES 一致（${prog.phases.map((p) => p.id).join()}）`
+			);
+			for (const n of nodes)
+				for (const id of n.picks ?? []) assert(phaseIds.has(id), `${tag}：框 ${n.id} 的 picks「${id}」是真实阶段`);
+			const covered = new Set(nodes.flatMap((n) => n.picks ?? []));
+			const missing = prog.phases.filter((p) => !covered.has(p.id)).map((p) => p.id);
+			assert(missing.length === 0, `${tag}：每个阶段都有框能点亮（缺：${missing.join(', ')}）`);
+
+			// 6) 两种机制要画出"反差点"：PCP 的 K/V 是凑来的，DCP 的 KV 是按位置分条的
+			if (kind === 'pcp') {
+				assert(
+					nodes.some((n) => n.id === 'kv' && n.picks?.includes('pcp-gather')),
+					`${tag}：有"K/V all-gather"这个框`
+				);
+				assert(
+					!prog.phases.some((p) => p.id.includes('all-reduce')),
+					`${tag}：PCP 流程里没有 all-reduce 这一步`
+				);
+			} else {
+				assert(
+					nodes.some((n) => n.id === 'dcpkv' && n.picks?.includes('dcp-layout')),
+					`${tag}：有"KV 按位置分条"这个框`
+				);
+				assert(
+					prog.phases.some((p) => p.id === 'dcp-a2a') && prog.phases.some((p) => p.id === 'dcp-merge'),
+					`${tag}：DCP 有 a2a 与 LSE 合并两步`
+				);
+			}
+		}
+	}
+
+	// ── 数学：分片结果必须与全量逐位相同（这是"为什么结果一样"的底气）──
+	for (const cp of CP_CHOICES) {
+		for (const strategy of ['zigzag', 'interleave'] as const) {
+			const tag = `PCP·${strategy} CP=${cp}`;
+			const pcp = buildPrefillCp(CP_CFG, cp, strategy);
+			assert(pcp.err < 1e-9, `${tag}：分片写回与全量逐位相同（err=${pcp.err}）`);
+			assert(pcp.ranks.length === cp, `${tag}：${cp} 张卡（实际 ${pcp.ranks.length}）`);
+			assert(
+				pcp.ranks.flatMap((r) => r.pos).sort((a, b) => a - b).join() === allPos.join(),
+				`${tag}：每个 token 恰好被一张卡算（不重不漏）`
+			);
+			assert(
+				pcp.ranks.every((r) => r.pos.length === SEQ / cp),
+				`${tag}：每卡 ${SEQ / cp} 个 token`
+			);
+			// all-gather 之后每卡都能看到全部 key：分数矩阵的列数 = S
+			assert(
+				pcp.ranks.every((r) => r.scores.every((row) => row.length === SEQ)),
+				`${tag}：每卡的分数覆盖全部 ${SEQ} 个 key（all-gather 的效果）`
+			);
+			// 因果掩码：位置 i 只看得到 i+1 个 key
+			const firstRank = pcp.ranks[0];
+			assert(
+				firstRank.visible.every((v, i) => v === firstRank.pos[i] + 1),
+				`${tag}：因果掩码按全局位置生效`
+			);
+			// 两种切法的差别全在"谁算哪几行 / 负载平不平"
+			if (strategy === 'zigzag') {
+				const half = SEQ / 2;
+				assert(pcp.ranks.every((r) => r.blocks.length === 2), `${tag}：每卡拿两块（配对）`);
+				assert(
+					pcp.ranks.every((r) => Math.min(...r.pos) < half && Math.max(...r.pos) >= half),
+					`${tag}：每卡各拿一个早块和一个晚块`
+				);
+				assert(
+					new Set(pcp.work).size === 1,
+					`${tag}：配对后各卡工作量相等（${pcp.work.join(' / ')}）`
+				);
+			} else {
+				assert(
+					pcp.blocks.every((b) => b.rank === b.i % cp),
+					`${tag}：块的归属 = 下标 mod ${cp}`
+				);
+				assert(
+					pcp.ranks.every((r) => r.pos.every((p) => p % cp === r.rank)),
+					`${tag}：每卡只拿 i mod ${cp} = r 的 token`
+				);
+				assert(
+					new Set(pcp.ranks.map((r) => [...r.pos].sort((a, b) => a - b).join(','))).size === cp,
+					`${tag}：${cp} 张卡的 token 集合互不相同`
+				);
+				assert(
+					Math.max(...pcp.work) > Math.min(...pcp.work),
+					`${tag}：因果掩码下负载有偏斜（${pcp.work.join(' / ')}），这正是与 zigzag 的差别`
+				);
+			}
+		}
+
+		const dcp = buildDecodeCp(CP_CFG, cp);
+		assert(dcp.err < 1e-9, `DCP CP=${cp}：LSE 合并与全量一致（err=${dcp.err}）`);
+		assert(dcp.ranks.length === cp, `DCP CP=${cp}：${cp} 张卡（实际 ${dcp.ranks.length}）`);
+		for (const r of dcp.ranks)
+			assert(r.owned.every((p) => p % cp === r.rank), `DCP CP=${cp}：rank ${r.rank} 只拥有 p mod ${cp} = ${r.rank}`);
+		assert(
+			dcp.ranks.flatMap((r) => r.owned).sort((a, b) => a - b).join() === allPos.join(),
+			`DCP CP=${cp}：KV 位置恰好分完（不重不漏）`
+		);
+		assert(
+			dcp.ranks.every((r) => r.owned.length === SEQ / cp),
+			`DCP CP=${cp}：每卡 KV = ${SEQ / cp} 个位置（1/${cp}）`
+		);
+		// 每张卡的 lse 都有限（只看得到部分 key，softmax 不完整，但可以精确合并）
+		assert(
+			dcp.ranks.every((r) => Number.isFinite(r.lse)),
+			`DCP CP=${cp}：每卡的 LSE 有限，可用于合并`
+		);
+		assert(
+			Number.isFinite(dcp.mergeLse) && dcp.mergeLse >= Math.max(...dcp.ranks.map((r) => r.lse)) - 1e-9,
+			`DCP CP=${cp}：合并后的 LSE ≥ 任一卡（logsumexp 的性质）`
+		);
+	}
+}
 console.log('\n[Linear vs MHA 对比页]');
 {
 	const matNear = (a: number[][], b: number[][], eps = 1e-9) => {

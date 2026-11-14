@@ -5,15 +5,34 @@
 	import Poster from '$lib/components/common/Poster.svelte';
 	import { allNodes } from '$lib/arch/layout';
 	import { buildParallelPoster } from '$lib/arch/posters/parallel';
+	import { buildCpPoster } from '$lib/arch/posters/cp';
 	import MoeFlowCanvas from '$lib/components/parallel/MoeFlowCanvas.svelte';
 	import AttentionFlowCanvas from '$lib/components/parallel/AttentionFlowCanvas.svelte';
-	import { PARALLEL_CFG, TP_CHOICES, type TpSize } from '$lib/parallel/config';
+	import PrefillCpCanvas from '$lib/components/parallel/PrefillCpCanvas.svelte';
+	import DecodeCpCanvas from '$lib/components/parallel/DecodeCpCanvas.svelte';
+	import {
+		CP_CFG,
+		CP_CHOICES,
+		PARALLEL_CFG,
+		TP_CHOICES,
+		type CpSizeChoice,
+		type TpSize
+	} from '$lib/parallel/config';
 	import { buildAttentionTp } from '$lib/parallel/attention-tp';
 	import { buildMoeTp } from '$lib/parallel/moe-tp';
+	import {
+		buildCpProgram,
+		buildDecodeCp,
+		buildPrefillCp,
+		type CpKind,
+		type CpSize,
+		type PcpStrategy
+	} from '$lib/parallel/cp';
 	import {
 		buildParallelProgram,
 		cursorAt,
 		type AttentionPhaseId,
+		type CpPhaseId,
 		type MoePhaseId,
 		type ParallelCursor,
 		type ParallelKind,
@@ -22,11 +41,13 @@
 	import { createParallelPlayer, type ParallelPlayer } from '$lib/parallel/player';
 
 	/**
-	 * 并行机制：Attention / MoE 的 TP 切分。
+	 * 并行机制：TP（Attention / MoE）与 CP（Prefill / Decode）。
 	 *
-	 * 上面一张**总图**，按 Megatron-LM 的画法：左边虚框是列并行（切权重，
-	 * 每卡算一份），右边虚框是行并行（部分和相加）。图上每个框都挂着播放器的阶段 id，
-	 * 播到哪一步，两张卡上对应的框就一起亮——图是"跟着讲"的，不是第二个入口。
+	 * 上面一张**总图**，两种机制各自一张：
+	 *   - TP：左虚框列并行（切权重），右虚框行并行（部分和相加）。
+	 *   - PCP 切 token：每卡算不同的行，K/V all-gather 凑齐，结尾没有 all-reduce。
+	 *   - DCP 切 KV 位置：每卡只读 1/C，留下 partial O 与 LSE 再精确合并。
+	 * 图上每个框都挂着播放器的阶段 id：播到哪一步，对应的框就亮；点框则反过来跳到那一段。
 	 *
 	 * 下面才是**画布**：所有步骤都画在同一页里，底部播放条按阶段推进，画布只改变
 	 * 各矩阵的揭示进度；宽度不够时横向滚动，不换行。
@@ -35,12 +56,26 @@
 
 	let kind = $state<ParallelKind>('attention');
 	let tp = $state<TpSize>(2);
+	let cp = $state<CpSize>(2);
+	/** PCP 的切分策略：zigzag（配对均衡）/ interleave（交错，DSA 模型必需） */
+	let strat = $state<PcpStrategy>('zigzag');
 	let speed = $state(1);
 	let playing = $state(false);
 
+	const isCp = $derived(kind === 'pcp' || kind === 'dcp');
+
 	const attn = $derived(buildAttentionTp(cfg, tp));
 	const moe = $derived(buildMoeTp(cfg, tp));
-	const program = $derived(buildParallelProgram(kind, tp, cfg, attn, moe));
+	const pcpTrace = $derived(buildPrefillCp(CP_CFG, cp, strat));
+	const dcpTrace = $derived(buildDecodeCp(CP_CFG, cp));
+
+	const program = $derived(
+		kind === 'pcp'
+			? buildCpProgram('pcp', cp, CP_CFG, strat)
+			: kind === 'dcp'
+				? buildCpProgram('dcp', cp, CP_CFG)
+				: buildParallelProgram(kind, tp, cfg, attn, moe)
+	);
 
 	// svelte-ignore state_referenced_locally
 	let cursor = $state<ParallelCursor>(cursorAt(program.phases, 0));
@@ -51,15 +86,19 @@
 	onMount(() => {
 		const q = new URLSearchParams(location.search);
 		const k = q.get('kind');
-		if (k === 'attention' || k === 'moe') kind = k;
+		if (k === 'attention' || k === 'moe' || k === 'pcp' || k === 'dcp') kind = k;
 		const t = Number(q.get('tp'));
 		if ((TP_CHOICES as readonly number[]).includes(t)) tp = t as TpSize;
+		const c = Number(q.get('cp'));
+		if ((CP_CHOICES as readonly number[]).includes(c)) cp = c as CpSize;
+		const st = q.get('strat');
+		if (st === 'zigzag' || st === 'interleave') strat = st;
 		pendingPhase = q.get('phase');
 		const at = Number(q.get('at'));
 		if (Number.isFinite(at) && at >= 0 && at <= 1) pendingAt = at;
 	});
 
-	// 切 TP / 板块时重建播放器，尽量停在同名阶段
+	// 切板块 / 切并行度时重建播放器，尽量停在同名阶段
 	$effect(() => {
 		const p = program;
 		const keep = untrack(() => pendingPhase ?? cursor.phase.id);
@@ -94,16 +133,28 @@
 	const overall = $derived(
 		program.totalMs > 0 ? (phase.startMs + p * phase.durationMs) / program.totalMs : 0
 	);
-	const kindLabel = $derived(kind === 'attention' ? 'Attention TP' : 'MoE TP');
+	const kindLabel = $derived(
+		kind === 'attention'
+			? 'Attention TP'
+			: kind === 'moe'
+				? 'MoE TP'
+				: kind === 'pcp'
+					? 'Prefill CP'
+					: 'Decode CP'
+	);
 	const phaseHint = $derived(
-		tp === 1 && (phase.id === 'all-reduce' || phase.id === 'moe-all-reduce')
+		!isCp && tp === 1 && (phase.id === 'all-reduce' || phase.id === 'moe-all-reduce')
 			? 'TP=1：没有通信'
 			: phase.hint
 	);
 
 	// ── 总图（arch poster）＋ 动画联动 ───────────────────────────
-	/** 图跟着 kind / tp 重建：TP 度变了，lane 数就变了 */
-	const poster = $derived(buildParallelPoster({ kind, tp, cfg }));
+	/** 图跟着 kind / 并行度重建：卡数变了，lane 数就变了 */
+	const poster = $derived(
+		isCp
+			? buildCpPoster({ kind: kind as CpKind, cp, cfg: CP_CFG, strategy: strat })
+			: buildParallelPoster({ kind, tp, cfg: PARALLEL_CFG })
+	);
 
 	/** 当前阶段代表的框：同一阶段在所有 lane 上的框会**一起**亮 */
 	const litIds = $derived(
@@ -139,18 +190,30 @@
 	}
 
 	const posterCaption = $derived(
-		'左边虚框 = 列并行：每张卡只拿到自己那一列权重，算出一个部分结果；右边虚框 = 行并行：' +
-			'各卡再乘自己的行块，最后 g = all-reduce 把部分和加起来。' +
-			`点任意框 → 下面的动画跳到那一步并继续播；反过来播放到哪一步，对应的框就亮。${
-				tp === 1 ? 'TP=1 时没有通信，g 只是个恒等。' : '所以结果与单卡逐位相同。'
-			}`
+		kind === 'pcp'
+			? strat === 'zigzag'
+				? '上面是 prompt 的 token 切分：zigzag 让每张卡各拿一个便宜块（只看几个 key）和一个贵块（要看全部），' +
+						'配起来负载才平。中间 K/V 靠一次 all-gather 凑齐，所以每卡算的是不同的行——' +
+						'结尾没有 all-reduce，这正是 CP 和 TP 最不一样的地方。点任意框 → 下面的动画跳到那一步。'
+				: 'interleave 不配对，直接按 i mod C 交错发牌：每卡的 token 均匀散布在整条序列上，' +
+						'代价是因果掩码下靠后的 token 更贵，负载不再完全相等（页下半部分有对照）。' +
+						'通信没变，还是每层一次 K/V all-gather，结尾同样没有 all-reduce。'
+			: kind === 'dcp'
+				? '上半回答"存什么"：TP 每卡都存全量 KV，DCP 只存 p mod C = r 的那 1/C。' +
+						'下半回答"怎么算"：每卡只在自己那些 key 上做注意力，softmax 不完整，于是留下 partial O 与 LSE，' +
+						'一次 packed all-to-all 之后用 log-sum-exp 精确合并。点任意框 → 下面的动画跳到那一步。'
+				: '左边虚框 = 列并行：每张卡只拿到自己那一列权重，算出一个部分结果；右边虚框 = 行并行：' +
+						'各卡再乘自己的行块，最后 g = all-reduce 把部分和加起来。' +
+						`点任意框 → 下面的动画跳到那一步并继续播；反过来播放到哪一步，对应的框就亮。${
+							tp === 1 ? 'TP=1 时没有通信，g 只是个恒等。' : '所以结果与单卡逐位相同。'
+						}`
 	);
 </script>
 
 <svelte:head>
 	<meta
 		name="description"
-		content="sglang 风格的张量并行：Attention 的列并行/行并行与 MoE 专家内的 TP 切分，一页画完整条流程。"
+		content="sglang 风格的并行机制：TP 的列并行/行并行、MoE 专家内的 TP 切分，以及预填充 CP 切 token、解码 CP 切 KV 位置，一页画完整条流程。"
 	/>
 </svelte:head>
 
@@ -167,36 +230,85 @@
 	</header>
 
 	<section class="lead">
-		<p>
-			张量并行（TP）不是"把模型复制几份"，而是<b>把矩阵切开</b>：QKV 按头<b>列切</b>、
-			O 投影按头拼接维<b>行切</b>，中间只需一次 all-reduce；MoE 则把<b>每个专家的中间维</b>切开，
-			专家本身仍完整地留在每张卡上。两种机制各自<b>一页画完</b>，宽度不够时向右延伸。
-		</p>
+		{#if kind === 'pcp'}
+			<p>
+				上下文并行（CP）切的是 <b>token</b>，不是权重。切完分给谁有两种发牌方式：
+				<b>zigzag</b> 把序列切成 2C 个连续块，rank r 拿第 r 块和倒数第 r 块——早块便宜、晚块贵，配起来才平；
+				<b>interleave</b> 直接按 <b>i mod C</b> 交错发牌，每卡的 token 均匀散布（DSA 这类按页对齐的模型只能用这个）。
+				两种切法下，每卡都只算自己那些行，K/V 用一次 <b>all-gather</b> 凑成全量，
+				所以结尾<b>没有 all-reduce</b>——变的是负载平衡，不是通信量。
+			</p>
+		{:else if kind === 'dcp'}
+			<p>
+				解码阶段 TP 已经把头切完了，可 MLA 只有一个 KV 头，<b>切不动</b>：每卡都得存一份全量 KV，
+				长上下文就卡在显存上。DCP 改成按<b>位置</b>分条：<b>p mod C = r</b>，每卡只存 1/C。
+				代价是每卡只看得到一部分 key、softmax 不完整，于是各自留下 <b>partial O 与 LSE</b>，
+				一次 packed all-to-all 之后用 <b>log-sum-exp</b> 精确合并。
+			</p>
+		{:else}
+			<p>
+				张量并行（TP）不是"把模型复制几份"，而是<b>把矩阵切开</b>：QKV 按头<b>列切</b>、
+				O 投影按头拼接维<b>行切</b>，中间只需一次 all-reduce；MoE 则把<b>每个专家的中间维</b>切开，
+				专家本身仍完整地留在每张卡上。两种机制各自<b>一页画完</b>，宽度不够时向右延伸。
+			</p>
+		{/if}
 	</section>
 
 	<section class="controls">
 		<div class="seg">
 			<button class:on={kind === 'attention'} onclick={() => (kind = 'attention')}>Attention TP</button>
 			<button class:on={kind === 'moe'} onclick={() => (kind = 'moe')}>MoE TP</button>
+			<button class:on={kind === 'pcp'} onclick={() => (kind = 'pcp')}>Prefill CP</button>
+			<button class:on={kind === 'dcp'} onclick={() => (kind = 'dcp')}>Decode CP</button>
 		</div>
 
-		<label>
-			<span class="ctl">TP 度</span>
-			<select bind:value={tp}>
-				{#each TP_CHOICES as n (n)}
-					<option value={n}>TP = {n}</option>
-				{/each}
-			</select>
-		</label>
-
-		<div class="field">
-			<span class="ctl">语义</span>
-			<span class="ro">MHA</span>
-		</div>
-		<div class="field" title="MLA 的 TP 规则不同，安排在 P2">
-			<span class="ctl">MLA</span>
-			<span class="ro muted">P2</span>
-		</div>
+		{#if isCp}
+			<label>
+				<span class="ctl">CP 度</span>
+				<select bind:value={cp}>
+					{#each CP_CHOICES as n (n)}
+						<option value={n}>CP = {n}</option>
+					{/each}
+				</select>
+			</label>
+			{#if kind === 'pcp'}
+				<div class="field" title="zigzag：配对后负载相等；interleave：交错，DSA 模型（GLM-5.x / V3.2）必需">
+					<span class="ctl">切分策略</span>
+					<div class="seg sm">
+						<button class:on={strat === 'zigzag'} onclick={() => (strat = 'zigzag')}>zigzag</button>
+						<button class:on={strat === 'interleave'} onclick={() => (strat = 'interleave')}>
+							interleave
+						</button>
+					</div>
+				</div>
+			{:else}
+				<div class="field">
+					<span class="ctl">集合通信</span>
+					<span class="ro">packed a2a</span>
+				</div>
+			{/if}
+			<div class="field" title="DCP 只挪 KV 的位置，头仍然按 TP 分布">
+				<span class="ctl">KV</span>
+				<span class="ro">{kind === 'pcp' ? 'all-gather' : `1/${cp} 条`}</span>
+			</div>
+		{:else}
+			<label>
+				<span class="ctl">TP 度</span>
+				<select bind:value={tp}>
+					{#each TP_CHOICES as n (n)}
+						<option value={n}>TP = {n}</option>
+					{/each}
+				</select>
+			</label>
+			<div class="field">
+				<span class="ctl">语义</span>
+				<span class="ro">MHA</span>
+			</div>
+			<div class="field" title="MLA 的 TP 规则不同，安排在 P2">
+				<span class="ctl">MLA</span>
+				<span class="ro muted">P2</span>
+			</div>
+		{/if}
 
 		<div class="spacer"></div>
 		<button class="ghost" onclick={() => player?.restart()}>↺ 从头开始</button>
@@ -212,7 +324,7 @@
 
 	<section class="card stage" class:flash bind:this={stageEl}>
 		<div class="card-head">
-			<h2>动画 · {kind === 'moe' ? 'MoE TP' : 'Attention TP'}</h2>
+			<h2>动画 · {kindLabel}</h2>
 			<span class="sub">{phase.title} · {phaseHint}</span>
 			<span class="spacer"></span>
 			<button
@@ -224,7 +336,11 @@
 		</div>
 		<div class="progress"><div class="fill" style={`width:${p * 100}%`}></div></div>
 
-		{#if kind === 'moe'}
+		{#if kind === 'pcp'}
+			<PrefillCpCanvas trace={pcpTrace} {cp} stage={phase.id as CpPhaseId} progress={p} />
+		{:else if kind === 'dcp'}
+			<DecodeCpCanvas trace={dcpTrace} {cp} stage={phase.id as CpPhaseId} progress={p} />
+		{:else if kind === 'moe'}
 			<MoeFlowCanvas trace={moe} {tp} stage={phase.id as MoePhaseId} progress={p} />
 		{:else}
 			<AttentionFlowCanvas trace={attn} {tp} stage={phase.id as AttentionPhaseId} progress={p} />
@@ -234,7 +350,13 @@
 	<footer class="hint">
 		<span>
 			尺寸：
-			{#if kind === 'attention'}
+			{#if kind === 'pcp'}
+				S = {CP_CFG.seq_len} · d = {CP_CFG.d_model} · H = {CP_CFG.num_heads} · d_h = {CP_CFG.head_dim}
+				· 每卡 {CP_CFG.seq_len / cp} 个 token
+			{:else if kind === 'dcp'}
+				S = {CP_CFG.seq_len} · d = {CP_CFG.d_model} · H = {CP_CFG.num_heads} · d_h = {CP_CFG.head_dim}
+				· 每卡 KV = {CP_CFG.seq_len / cp} 个位置
+			{:else if kind === 'attention'}
 				S = {cfg.seq_len} · d = {cfg.d_model} · H = {cfg.num_heads} · d_h = {cfg.head_dim}
 			{:else}
 				S = {cfg.seq_len} · d = {cfg.d_model} · E = {cfg.num_routed_experts} · top-k = {cfg.top_k}
@@ -243,6 +365,12 @@
 		</span>
 		{#if kind === 'attention'}
 			<span>规则对照 sglang：QKV 列并行 / O 行并行</span>
+		{:else if kind === 'moe'}
+			<span>规则对照 sglang：专家内按中间维切，专家本身不搬家</span>
+		{:else if kind === 'pcp'}
+			<span>规则对照 sglang：--enable-prefill-cp --cp-strategy {strat} --attn-cp-size</span>
+		{:else}
+			<span>规则对照 sglang：--dcp-size {cp}（位置 p 归 rank p mod {cp}）</span>
 		{/if}
 	</footer>
 
@@ -376,6 +504,12 @@
 		font-size: 0.7rem;
 		color: #64748b;
 		cursor: pointer;
+		white-space: nowrap;
+	}
+	.seg.sm button {
+		padding: 0.12rem 0.45rem;
+		font-size: 0.64rem;
+		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 	}
 	.seg button.on {
 		background: #fff;
