@@ -2,11 +2,12 @@
 	import { base } from '$app/paths';
 
 	/**
-	 * 顶层板块切换：模型机制（LLM 主页面）/ 扩散模型 / 内核机制（执行调度）/
+	 * 顶层板块切换：模型机制（LLM 主页面）/ 扩散模型 / 引擎对比 / 内核机制（执行调度）/
 	 * 并行机制（TP 切分）/ 硬件机制 / 投机解码。
 	 *
 	 * 板块是**平级**的：主线讲「LLM 算什么」，扩散讲「另一类模型算什么」（图生成没有
 	 * 因果掩码、多了一条采样循环，塞进主线的模型下拉会把两套维度体系搅在一起），
+	 * 引擎对比讲「同一类推理在不同引擎里各以什么为调度单位」（token 步 / 去噪步 / stage），
 	 * 内核讲「同一份数学在 GPU 上怎么算」，并行讲「切到多张卡上怎么算」，
 	 * 硬件讲「同一段内核在五代芯片上各拆成什么」，
 	 * 投机解码讲「训练期多挂的 MTP 头怎么在推理时换成吞吐」。
@@ -16,13 +17,14 @@
 	let {
 		active
 	}: {
-		active: 'model' | 'diffusion' | 'kernel' | 'parallel' | 'hardware' | 'speculative';
+		active: 'model' | 'diffusion' | 'engines' | 'kernel' | 'parallel' | 'hardware' | 'speculative';
 	} = $props();
 </script>
 
 <nav class="topnav">
 	<a class="tab" class:on={active === 'model'} href={base + '/'}>模型机制</a>
 	<a class="tab" class:on={active === 'diffusion'} href={base + '/diffusion/'}>扩散模型</a>
+	<a class="tab" class:on={active === 'engines'} href={base + '/engines/'}>引擎对比</a>
 	<a class="tab" class:on={active === 'kernel'} href={base + '/kernel/'}>内核机制</a>
 	<a class="tab" class:on={active === 'parallel'} href={base + '/parallel/'}>并行机制</a>
 	<a class="tab" class:on={active === 'hardware'} href={base + '/hardware/'}>硬件机制</a>

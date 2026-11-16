@@ -43,6 +43,7 @@ import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from 
 import { buildLlmPoster } from '../src/lib/arch/posters/llm';
 import { buildParallelPoster } from '../src/lib/arch/posters/parallel';
 import { buildCpPoster } from '../src/lib/arch/posters/cp';
+import { ENGINES_POSTER } from '../src/lib/arch/posters/engines';
 import {
 	animationUnits,
 	progressOf,
@@ -6667,6 +6668,78 @@ console.log('\n[投机解码：下钻动画与图上的数字对得上]');
 			assertNoDuplicateMatrices(d.steps, where);
 		}
 		assert(stepsAll >= 15, `${tag}侧下钻总步数 ${stepsAll} 步（够讲完整条链）`);
+	}
+}
+
+// ── 引擎对比板块：一张 poster（A/B/C 三张引擎卡 + 包含关系带）─────────────
+//
+// 这一页的图是"三张卡并排 + 一条底带"，每张卡里塞 3 个小框和一条示意时间线：
+// 手调坐标最容易出的错不是数学，而是小框压小框、卡片捅出面板、标题撑破框。
+// 下面的四条完整流程图是手摆 SVG（`src/lib/engines/figs/`），不在这套断言里。
+{
+	const tag = '引擎对比';
+	const spec = ENGINES_POSTER;
+	const nodes = allNodes(spec);
+
+	// 1) id 唯一：三张卡里的 `px-chain-i` / lane tick 都是循环生成的，最容易撞名
+	const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+	assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+	assert(nodes.length >= 20, `${tag}：图上有 ${nodes.length} 个框（三张卡 × 小框 + 示意车道）`);
+
+	// 2) 全部在画布内
+	assert(
+		nodes.every((n) => n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height),
+		`${tag}：所有框都在画布内`
+	);
+	assert(
+		spec.panels.every((p) => p.x >= 0 && p.y >= 0 && p.x + p.w <= spec.width && p.y + p.h <= spec.height),
+		`${tag}：所有面板都在画布内`
+	);
+
+	// 3) 卡片必须留在自己那格里：不压标题、不出左右、不出底边
+	for (const p of spec.panels) {
+		for (let i = 0; i < p.cards.length; i++)
+			for (let j = i + 1; j < p.cards.length; j++)
+				assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：面板 ${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+		assert(p.cards.every((c) => c.y >= p.y + 44), `${tag}：面板 ${p.id} 的卡片都在标题下方`);
+		assert(
+			p.cards.every((c) => c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16),
+			`${tag}：面板 ${p.id} 的卡片不出左右边界`
+		);
+		assert(p.cards.every((c) => c.y + c.h <= p.y + p.h - 20), `${tag}：面板 ${p.id} 的卡片不出底边`);
+	}
+	for (let i = 0; i < spec.panels.length; i++)
+		for (let j = i + 1; j < spec.panels.length; j++)
+			assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+
+	// 4) 三张卡等宽等距：横向对比靠的就是"结构完全一致"
+	const [a, b, c] = spec.panels;
+	assert(a.w === b.w && b.w === c.w && a.y === b.y && a.h === b.h, `${tag}：前三张引擎卡同宽同高同顶边`);
+	assert(b.x - a.x === c.x - b.x, `${tag}：三张引擎卡等间距（${b.x - a.x}px）`);
+
+	// 5) 标题放得下（中文按 1em 估宽；小框 fs=8.5，最容易溢出）
+	const tooWide = [
+		...spec.nodes.map((n) => ({ id: n.id, w: n.w, fs: n.fontSize ?? 15.5, t: n.title })),
+		...spec.panels.flatMap((p) => p.cards.map((k) => ({ id: k.id, w: k.w, fs: k.fontSize ?? 10.5, t: k.title })))
+	].filter((x) => textWidth(x.t, x.fs) > x.w - 16);
+	assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.map((x) => x.id).join(', ') + '）' : ''}`);
+
+	// 6) 连线端点接在框边
+	const byId = nodeIndex(spec);
+	const rects = [...spec.nodes, ...spec.panels, ...nodes];
+	const onEdge = (pt: [number, number]) =>
+		rects.some((r) => {
+			const [x, y] = pt;
+			const near = (p: number, q: number) => Math.abs(p - q) <= 2;
+			const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+			const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+			return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+		});
+	for (const e of spec.edges) {
+		const pts = edgePoints(e, byId);
+		assert(pts.length >= 2, `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 至少有 2 个点`);
+		assert(onEdge(pts[0]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的起点接在框边`);
+		assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的终点接在框边`);
 	}
 }
 
