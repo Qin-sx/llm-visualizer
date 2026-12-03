@@ -237,7 +237,7 @@ function mhcSteps(
 	/** `fn` 的真实形状标注（界面上提示真实与演示各是多少） */
 	const fnReal = `真实 [(2+${realHc})·${realHc}, ${realHc}×${R.d_model}] = [${realMix}, ${realHc * R.d_model}]（此处演示 [${mixN}, ${hc * D}]）`;
 	const headFnReal = `真实 [${realHc}, ${realHc}×${R.d_model}] = [${realHc}, ${realHc * R.d_model}]（此处演示 [${hc}, ${hc * D}]）`;
-	/** 真实是 `hc_mult` 条流，展示只画 `hc` 条——每个 mHC 页面都标注（用户定的简化） */
+	/** 真实是 `hc_mult` 条流，展示只画 `hc` 条——每个 mHC 页面都标注这是简化画法 */
 	const hcNote = `**真实 ${REAL_V4_FLASH.hc_mult} 条流，此处只演示 ${hc} 条**`;
 	const streamNames = Array.from({ length: hc }, (_, k) => `r_${k}`).join('..');
 	const initNote = lt.layer === 0 ? `（第 0 层的 ${hc} 条流是**同一份 embedding**，真实如此）` : '';
@@ -426,7 +426,7 @@ function mhcSteps(
 		postRef: string
 	): Step => {
 		const concat: Mat = Array.from({ length: S }, (_, i) => streams.flatMap((s) => s[i]));
-		// sglang 里 `mixes = F.linear(x_flat, hc_fn) * rsqrt`——F.linear 就是 x_flat @ hc_fnᵀ。
+		// `mixes = F.linear(x_flat, hc_fn) * rsqrt`，而 F.linear 就是 x_flat @ hc_fnᵀ。
 		// 先把"投影结果（未缩放）"算出来画成真矩阵乘，再 ×rsqrt 得到 mixes。
 		const fnT: Mat = transpose(mix.fn); // [hc·D, mix]
 		const raw: Mat = matmul(concat, fnT); // [S, mix]

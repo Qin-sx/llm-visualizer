@@ -15,19 +15,19 @@
 	import {
 		BOX_H,
 		BOX_TOP,
-		COL_K,
-		COL_W,
-		COL_X,
-		CX,
+		IK,
+		IW,
+		IX,
+		ICX,
 		DR,
 		R,
 		VW,
-		feedPath,
-		hLink
+		feedPathI,
+		hLinkI
 	} from '$lib/mtp/cols';
 
 	/**
-	 * 推理视图：三个「头」并排 —— 主模型、MTP 第 1 轮、MTP 第 2 轮。
+	 * MTP 的起草图：四个「头」并排 —— 主模型，以及同一个头连跑的起草 1/2/3。
 	 *
 	 * 每个 MTP 块都画清楚两个输入、一个输出：
 	 *   输入 A：上一层（或主模型）给过来的 h（蓝折线从左边绕进来）
@@ -39,9 +39,17 @@
 		phase,
 		progress = 0,
 		onpick,
-		lit = null
-	}: { phase: MtpPhase; progress?: number; onpick?: (key: string) => void; lit?: string | null } =
-		$props();
+		lit = null,
+		/** 哪些阶段是「一轮的开始」：那一段里四列才逐列长出来。
+		 *  独立推理页是 fwd1/fwd2（1/5）；谱系站点只有 4 段，第二轮从「账」那一段开始（1/6）。 */
+		starts = [1, 5]
+	}: {
+		phase: MtpPhase;
+		progress?: number;
+		onpick?: (key: string) => void;
+		lit?: string | null;
+		starts?: number[];
+	} = $props();
 
 	/** 图上可点的区域：三列都是「草稿」，token 带是「提交」（target / verify 已各自成图，不在这张画布里） */
 	const HITS: {
@@ -53,9 +61,10 @@
 		w: number;
 		h: number;
 	}[] = [
-		{ id: 'c0', pick: 'draft', tip: '主模型这一列：一次前向顺带出 2 个草稿', x: COL_X[0], y: BOX_TOP, w: COL_W, h: BOX_H },
-		{ id: 'c1', pick: 'draft', tip: 'MTP-1 这一列：拼 h⁰ 与 Emb，出第 1 个草稿', x: COL_X[1], y: BOX_TOP, w: COL_W, h: BOX_H },
-		{ id: 'c2', pick: 'draft', tip: 'MTP-2 这一列：再拼一次，出第 2 个草稿', x: COL_X[2], y: BOX_TOP, w: COL_W, h: BOX_H },
+		{ id: 'c0', pick: 'draft', tip: '主模型这一列：一次前向顺带出 3 个草稿', x: IX[0], y: BOX_TOP, w: IW, h: BOX_H },
+		{ id: 'c1', pick: 'draft', tip: 'MTP-1 这一列：拼 h⁰ 与 Emb，出第 1 个草稿', x: IX[1], y: BOX_TOP, w: IW, h: BOX_H },
+		{ id: 'c2', pick: 'draft', tip: 'MTP-2 这一列：再拼一次，出第 2 个草稿', x: IX[2], y: BOX_TOP, w: IW, h: BOX_H },
+		{ id: 'c3', pick: 'draft', tip: 'MTP-3 这一列：再往下推一格，出第 3 个草稿', x: IX[3], y: BOX_TOP, w: IW, h: BOX_H },
 		{ id: 'strip', pick: 'commit', tip: 'token 带：被接受的落位，被拒的作废', x: 88, y: 510, w: 848, h: 58 }
 	];
 
@@ -78,33 +87,40 @@
 	const tokB = $derived(fwd.main);
 	const tokC = $derived(fwd.drafts[0]);
 	const tokD = $derived(fwd.drafts[1]);
+	const tokE = $derived(fwd.drafts[2]);
 
-	/** 两个草稿各自的判决：验证阶段之后才显示 */
-	const ver = $derived<(Verdict | null)[]>(idx >= 3 ? [...fwd.verdicts] : [null, null]);
+	/** 三个草稿各自的判决：验证阶段之后才显示 */
+	const ver = $derived<(Verdict | null)[]>(idx >= 3 ? [...fwd.verdicts] : [null, null, null]);
 
 	// ---------- 揭示 ----------
-	// fwd1 是「一次前向拿 1 个真 token + 2 个草稿」的那一段：三列要在这一段里依次长出来，
-	// 而不是等到后面的阶段才出现，否则讲「两个草稿」时右边是空的。
+	// fwd1 是「一次前向拿 1 个真 token + 3 个草稿」的那一段：四列要在这一段里依次长出来，
+	// 而不是等到后面的阶段才出现，否则讲「三个草稿」时右边是空的。
 	const b = $derived(Math.max(0, Math.min(1, progress)));
 	const ramp = (t: number, span = 0.08) => Math.max(0, Math.min(1, (b - t) / span));
-	/** 列的「建造进度」：fwd1 那一段里两列依次长出来（0.3 / 0.62 起手），之后固定成 1 */
-	const lvlB = $derived(idx >= 1 ? (idx === 1 ? ramp(0.15, 0.5) : 1) : 0);
-	const lvlC = $derived(idx >= 1 ? (idx === 1 ? ramp(0.5, 0.5) : 1) : 0);
+	/** 这一轮的第一段：四列要逐列长出来，两轮用同一套节奏 */
+	const fresh = $derived(starts.includes(idx));
+	/** 列的「建造进度」：一轮的第一段里依次长出来（0.15 / 0.42 / 0.66 起手），其余阶段固定成 1 */
+	const lvlB = $derived(idx >= 1 ? (fresh ? ramp(0.12, 0.45) : 1) : 0);
+	const lvlC = $derived(idx >= 1 ? (fresh ? ramp(0.34, 0.45) : 1) : 0);
+	const lvlD = $derived(idx >= 1 ? (fresh ? ramp(0.56, 0.44) : 1) : 0);
 	const colOp = (l: number) => (0.42 + 0.58 * l).toFixed(3);
 	const colLift = (l: number) => `translateY(${((1 - l) * 10).toFixed(2)}px)`;
 	const showHeadA = $derived(idx >= 1);
-	const drawAB = $derived(idx >= 2 ? 1 : idx === 1 ? ramp(0.26) : 0);
-	const drawBC = $derived(idx >= 2 ? 1 : idx === 1 ? ramp(0.6) : 0);
+	const drawAB = $derived(idx >= 1 ? (fresh ? ramp(0.26) : 1) : 0);
+	const drawBC = $derived(idx >= 1 ? (fresh ? ramp(0.52) : 1) : 0);
+	const drawCD = $derived(idx >= 1 ? (fresh ? ramp(0.74, 0.26) : 1) : 0);
 
-	const linkAB = $derived(hLink(CX[0] + R.hpill.w / 2, R.hpill.y + R.hpill.h / 2, 1));
-	const linkBC = $derived(hLink(CX[1] + R.trm.w / 2, R.trm.y + R.trm.h / 2, 2));
+	const linkAB = $derived(hLinkI(ICX[0] + R.hpill.w / 2, R.hpill.y + R.hpill.h / 2, 1));
+	const linkBC = $derived(hLinkI(ICX[1] + R.trm.w / 2, R.trm.y + R.trm.h / 2, 2));
+	const linkCD = $derived(hLinkI(ICX[2] + R.trm.w / 2, R.trm.y + R.trm.h / 2, 3));
 
-	// 这张图只画「起草」：三列 + token 带。target 与 verify 各有自己的一张图和一段动画
-	// （InferTarget.svelte / InferVerify.svelte），这里一块都不共。
+	// 这张图只画「起草」：四列 + token 带。verify 另有自己的一张图（InferVerify.svelte），
+	// 这里一块都不共。
 	const IVH = DR.ih;
 
-	const feedAB = $derived(feedPath(CX[0] + R.chip.w / 2, 1));
-	const feedBC = $derived(feedPath(CX[1] + R.chip.w / 2, 2));
+	const feedAB = $derived(feedPathI(ICX[0] + R.chip.w / 2, 1));
+	const feedBC = $derived(feedPathI(ICX[1] + R.chip.w / 2, 2));
+	const feedCD = $derived(feedPathI(ICX[2] + R.chip.w / 2, 3));
 </script>
 
 <svg
@@ -125,112 +141,126 @@
 		</marker>
 	</defs>
 
+	<!-- 这一轮是第几轮：词整条换掉的时候，靠这枚徽标说话 -->
+	<g style="opacity:{idx >= 1 ? 1 : 0.45}">
+		<rect x={254} y={6} width={118} height={21} rx="10.5" class="rb" />
+		<text x={313} y={20} class="rb-t">第 {roundIdx + 1} 轮 / 共 {ROUNDS.length} 轮</text>
+	</g>
+
 	<!-- ===================== 列容器 ===================== -->
-	{#each COL_X as x, i (x)}
-		{@const lv = i === 0 ? 1 : i === 1 ? lvlB : lvlC}
+	{#each IX as x, i (x)}
+		{@const lv = i === 0 ? 1 : i === 1 ? lvlB : i === 2 ? lvlC : lvlD}
 		{@const up = lv > 0.02}
 		<g class="col" style="opacity:{colOp(lv)};transform:{colLift(lv)}">
 			<rect
 				x={x}
 				y={BOX_TOP}
-				width={COL_W}
+				width={IW}
 				height={BOX_H}
 				rx="16"
-				fill={COL_K[i]}
+				fill={IK[i]}
 				fill-opacity="0.035"
-				stroke={COL_K[i]}
+				stroke={IK[i]}
 				stroke-opacity={up ? 0.28 : 0.4}
 				stroke-width="1.2"
 				stroke-dasharray={up ? 'none' : '6 5'}
 			/>
-			<text x={CX[i]} y={30} class="col-h" fill={COL_K[i]}>
-				{i === 0 ? '① 主模型（深度 0）' : i === 1 ? '② MTP 模块 1（深度 1）' : '③ MTP 模块 2（深度 2）'}
+			<text x={ICX[i]} y={30} class="col-h" fill={IK[i]}>
+				{i === 0
+					? '① 主模型（深度 0）'
+					: i === 1
+						? '② MTP 模块 1（深度 1）'
+						: i === 2
+							? '③ MTP 模块 2（深度 2）'
+							: '④ MTP 模块 3（深度 3）'}
 			</text>
-			<text x={CX[i]} y={47} class="col-s">
+			<text x={ICX[i]} y={47} class="col-s">
 				{i === 0
 					? `第 ${fwd.n} 次前向：读入「${fwd.input}」，出 h⁰ 与 P⁰`
 					: i === 1
 						? '同一次前向里接着跑：h⁰ + Emb(刚采的 token) → 草稿'
-						: '再往下推一格：h¹ + Emb(上一格的草稿) → 更远的草稿'}
+						: i === 2
+							? '再往下推一格：h¹ + Emb(上一格的草稿) → 更远的草稿'
+							: '最后一格：h² + Emb(上一个草稿) → 第 3 个草稿'}
 			</text>
 		</g>
 	{/each}
 
 	<!-- ===================== ① 主模型 ===================== -->
-	<rect x={CX[0] - R.tok.w / 2} y={R.tok.y} width={R.tok.w} height={R.tok.h} rx="8" class="chip-in" />
-	<text x={CX[0]} y={R.tok.y + 21} class="tok-t">{tokA}</text>
+	<rect x={ICX[0] - R.tok.w / 2} y={R.tok.y} width={R.tok.w} height={R.tok.h} rx="8" class="chip-in" />
+	<text x={ICX[0]} y={R.tok.y + 21} class="tok-t">{tokA}</text>
 
-	<path d={`M${CX[0]},${R.tok.y} V${R.emb.y + R.emb.h}`} class="link" marker-end="url(#iAr)" />
-	<rect x={CX[0] - R.emb.w / 2} y={R.emb.y} width={R.emb.w} height={R.emb.h} rx="9" class="box-shared" />
-	<text x={CX[0]} y={R.emb.y + 18} class="bx-t sm">Emb（共享）</text>
-	<text x={CX[0]} y={R.emb.y + 29} class="bx-s">token → d</text>
+	<path d={`M${ICX[0]},${R.tok.y} V${R.emb.y + R.emb.h}`} class="link" marker-end="url(#iAr)" />
+	<rect x={ICX[0] - R.emb.w / 2} y={R.emb.y} width={R.emb.w} height={R.emb.h} rx="9" class="box-shared" />
+	<text x={ICX[0]} y={R.emb.y + 18} class="bx-t sm">Emb（共享）</text>
+	<text x={ICX[0]} y={R.emb.y + 29} class="bx-s">token → d</text>
 
-	<path d={`M${CX[0]},${R.emb.y} V${R.trunk.y + R.trunk.h}`} class="link" marker-end="url(#iAr)" />
+	<path d={`M${ICX[0]},${R.emb.y} V${R.trunk.y + R.trunk.h}`} class="link" marker-end="url(#iAr)" />
 	<rect
-		x={CX[0] - R.trunk.w / 2}
+		x={ICX[0] - R.trunk.w / 2}
 		y={R.trunk.y}
 		width={R.trunk.w}
 		height={R.trunk.h}
 		rx="10"
 		class="box-trunk"
 	/>
-	<text x={CX[0]} y={R.trunk.y + 42} class="bx-t">主干网络</text>
-	<text x={CX[0]} y={R.trunk.y + 66} class="bx-s">61 层 · 一次前向</text>
-	<text x={CX[0]} y={R.trunk.y + 88} class="bx-s dim">整条序列并行，每个位置一份 h</text>
+	<text x={ICX[0]} y={R.trunk.y + 42} class="bx-t">主干网络</text>
+	<text x={ICX[0]} y={R.trunk.y + 66} class="bx-s">61 层 · 一次前向</text>
+	<text x={ICX[0]} y={R.trunk.y + 88} class="bx-s dim">整条序列并行，每个位置一份 h</text>
 
 	<g class="col" style="opacity:{showHeadA ? 1 : 0.3}">
-		<path d={`M${CX[0]},${R.trunk.y} V${R.hpill.y + R.hpill.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[0]},${R.trunk.y} V${R.hpill.y + R.hpill.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[0] - R.hpill.w / 2}
+			x={ICX[0] - R.hpill.w / 2}
 			y={R.hpill.y}
 			width={R.hpill.w}
 			height={R.hpill.h}
 			rx="8"
 			class="box-h"
 		/>
-		<text x={CX[0]} y={R.hpill.y + 20} class="bx-t sm">h⁰ · d</text>
+		<text x={ICX[0]} y={R.hpill.y + 20} class="bx-t sm">h⁰ · d</text>
 
-		<path d={`M${CX[0]},${R.hpill.y} V${R.head.y + R.head.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[0]},${R.hpill.y} V${R.head.y + R.head.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[0] - R.head.w / 2}
+			x={ICX[0] - R.head.w / 2}
 			y={R.head.y}
 			width={R.head.w}
 			height={R.head.h}
 			rx="9"
 			class="box-shared"
 		/>
-		<text x={CX[0]} y={R.head.y + 16} class="bx-t sm">OutHead（共享）</text>
-		<text x={CX[0]} y={R.head.y + 31} class="bx-s">d → |V|</text>
+		<text x={ICX[0]} y={R.head.y + 16} class="bx-t sm">OutHead（共享）</text>
+		<text x={ICX[0]} y={R.head.y + 31} class="bx-s">d → |V|</text>
 
-		<path d={`M${CX[0]},${R.head.y} V${R.chip.y + R.chip.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[0]},${R.head.y} V${R.chip.y + R.chip.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[0] - R.chip.w / 2}
+			x={ICX[0] - R.chip.w / 2}
 			y={R.chip.y}
 			width={R.chip.w}
 			height={R.chip.h}
 			rx="9"
 			class="chip-out i"
 		/>
-		<text x={CX[0]} y={R.chip.y + 15} class="mini">P⁰ → 采样</text>
-		<text x={CX[0]} y={R.chip.y + 30} class="chip-strong i">{tokB}</text>
+		<text x={ICX[0]} y={R.chip.y + 15} class="mini">P⁰ → 采样</text>
+		<text x={ICX[0]} y={R.chip.y + 30} class="chip-strong i">{tokB}</text>
 	</g>
 
 	<!-- ===================== ②③ MTP 块 ===================== -->
 	{#snippet mtpCol(col: number, k: number, tIn: string, tOut: string, hFrom: string, v: Verdict | null)}
-		<path d={`M${CX[col]},${R.head.y} V${R.chip.y + R.chip.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[col]},${R.head.y} V${R.chip.y + R.chip.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.chip.w / 2}
+			x={ICX[col] - R.chip.w / 2}
 			y={R.chip.y}
 			width={R.chip.w}
 			height={R.chip.h}
 			rx="9"
 			class="chip-out a"
 		/>
-		<text x={CX[col]} y={R.chip.y + 15} class="mini">P{sub(k)} → 采样</text>
-		<text x={CX[col]} y={R.chip.y + 30} class="chip-strong a">{tOut}</text>
+		<text x={ICX[col]} y={R.chip.y + 15} class="mini">P{sub(k)} → 采样</text>
+		<text x={ICX[col]} y={R.chip.y + 30} class="chip-strong a">{tOut}</text>
 		{#if v !== null}
 			<circle
-				cx={CX[col] + R.chip.w / 2 + 14}
+				cx={ICX[col] + R.chip.w / 2 + 14}
 				cy={R.chip.y + 16}
 				r="11"
 				class="vbadge"
@@ -238,7 +268,7 @@
 				class:no={v === 'reject'}
 			/>
 			<text
-				x={CX[col] + R.chip.w / 2 + 14}
+				x={ICX[col] + R.chip.w / 2 + 14}
 				y={R.chip.y + 20}
 				class="vbadge-t"
 				class:ok={v === 'accept'}
@@ -247,53 +277,53 @@
 		{/if}
 
 		<rect
-			x={CX[col] - R.head.w / 2}
+			x={ICX[col] - R.head.w / 2}
 			y={R.head.y}
 			width={R.head.w}
 			height={R.head.h}
 			rx="9"
 			class="box-shared"
 		/>
-		<text x={CX[col]} y={R.head.y + 16} class="bx-t sm">OutHead（共享）</text>
-		<text x={CX[col]} y={R.head.y + 31} class="bx-s">d → |V|</text>
+		<text x={ICX[col]} y={R.head.y + 16} class="bx-t sm">OutHead（共享）</text>
+		<text x={ICX[col]} y={R.head.y + 31} class="bx-s">d → |V|</text>
 
-		<path d={`M${CX[col]},${R.trm.y} V${R.head.y + R.head.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[col]},${R.trm.y} V${R.head.y + R.head.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.trm.w / 2}
+			x={ICX[col] - R.trm.w / 2}
 			y={R.trm.y}
 			width={R.trm.w}
 			height={R.trm.h}
 			rx="9"
 			class="box-own"
 		/>
-		<text x={CX[col]} y={R.trm.y + 18} class="bx-t am">TRM{sub(k)}</text>
-		<text x={CX[col]} y={R.trm.y + 34} class="bx-s">d → d · 这一层只属于这个模块</text>
+		<text x={ICX[col]} y={R.trm.y + 18} class="bx-t am">TRM{sub(k)}</text>
+		<text x={ICX[col]} y={R.trm.y + 34} class="bx-s">d → d · 这一层只属于这个模块</text>
 
-		<path d={`M${CX[col]},${R.mk.y} V${R.trm.y + R.trm.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[col]},${R.mk.y} V${R.trm.y + R.trm.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.mk.w / 2}
+			x={ICX[col] - R.mk.w / 2}
 			y={R.mk.y}
 			width={R.mk.w}
 			height={R.mk.h}
 			rx="9"
 			class="box-own"
 		/>
-		<text x={CX[col]} y={R.mk.y + 16} class="bx-t am">M{sub(k)} · 2d → d</text>
-		<text x={CX[col]} y={R.mk.y + 30} class="bx-s">投影回模型的宽度</text>
+		<text x={ICX[col]} y={R.mk.y + 16} class="bx-t am">M{sub(k)} · 2d → d</text>
+		<text x={ICX[col]} y={R.mk.y + 30} class="bx-s">投影回模型的宽度</text>
 
-		<path d={`M${CX[col]},${R.cat.y} V${R.mk.y + R.mk.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[col]},${R.cat.y} V${R.mk.y + R.mk.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.cat.w / 2}
+			x={ICX[col] - R.cat.w / 2}
 			y={R.cat.y}
 			width={R.cat.w}
 			height={R.cat.h}
 			rx="9"
 			class="cat"
 		/>
-		<text x={CX[col]} y={R.cat.y + 13} class="cat-t">concat 两个 RMSNorm 的输出 → 2d</text>
+		<text x={ICX[col]} y={R.cat.y + 13} class="cat-t">两路归一化后拼接 → 2d</text>
 
-		{@const rxL = CX[col] - (R.rms.w + R.rms.gap) / 2}
-		{@const rxR = CX[col] + (R.rms.w + R.rms.gap) / 2}
+		{@const rxL = ICX[col] - (R.rms.w + R.rms.gap) / 2}
+		{@const rxR = ICX[col] + (R.rms.w + R.rms.gap) / 2}
 		<path d={`M${rxL},${R.rms.y} V${R.cat.y + R.cat.h}`} class="link" marker-end="url(#iAr)" />
 		<path d={`M${rxR},${R.rms.y} V${R.cat.y + R.cat.h}`} class="link" marker-end="url(#iAr)" />
 		<rect x={rxL - R.rms.w / 2} y={R.rms.y} width={R.rms.w} height={R.rms.h} rx="8" class="box-rms" />
@@ -305,26 +335,26 @@
 
 		<path d={`M${rxR},${R.emb.y} V${R.rms.y + R.rms.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.emb.w / 2}
+			x={ICX[col] - R.emb.w / 2}
 			y={R.emb.y}
 			width={R.emb.w}
 			height={R.emb.h}
 			rx="9"
 			class="box-shared"
 		/>
-		<text x={CX[col]} y={R.emb.y + 18} class="bx-t sm">Emb（共享）</text>
-		<text x={CX[col]} y={R.emb.y + 29} class="bx-s">token → d</text>
+		<text x={ICX[col]} y={R.emb.y + 18} class="bx-t sm">Emb（共享）</text>
+		<text x={ICX[col]} y={R.emb.y + 29} class="bx-s">token → d</text>
 
-		<path d={`M${CX[col]},${R.tok.y} V${R.emb.y + R.emb.h}`} class="link" marker-end="url(#iAr)" />
+		<path d={`M${ICX[col]},${R.tok.y} V${R.emb.y + R.emb.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
-			x={CX[col] - R.tok.w / 2}
+			x={ICX[col] - R.tok.w / 2}
 			y={R.tok.y}
 			width={R.tok.w}
 			height={R.tok.h}
 			rx="8"
 			class="chip-in draft"
 		/>
-		<text x={CX[col]} y={R.tok.y + 21} class="tok-t">{tIn}</text>
+		<text x={ICX[col]} y={R.tok.y + 21} class="tok-t">{tIn}</text>
 	{/snippet}
 
 	<!-- 还没讲到的列先淡色摆着，首屏能看出「三列 = 三次前向」 -->
@@ -333,6 +363,9 @@
 	</g>
 	<g class="col" style="opacity:{colOp(lvlC)};transform:{colLift(lvlC)}">
 		{@render mtpCol(2, 2, tokC, tokD, 'h¹ · d', ver[1])}
+	</g>
+	<g class="col" style="opacity:{colOp(lvlD)};transform:{colLift(lvlD)}">
+		{@render mtpCol(3, 3, tokD, tokE, 'h² · d', ver[2])}
 	</g>
 
 	<!-- ===================== h 的传递（蓝折线） ===================== -->
@@ -348,8 +381,14 @@
 		pathLength="1"
 		style="stroke-dasharray:1;stroke-dashoffset:{1 - drawBC};opacity:{drawBC > 0.02 ? 1 : 0}"
 	/>
+	<path
+		d={linkCD.d}
+		class="link-h"
+		pathLength="1"
+		style="stroke-dasharray:1;stroke-dashoffset:{1 - drawCD};opacity:{drawCD > 0.02 ? 1 : 0}"
+	/>
 	{#if lvlB > 0.02}
-		<text x={(CX[0] + R.hpill.w / 2 + COL_X[1]) / 2} y={R.hpill.y + R.hpill.h / 2 - 9} class="h-t">h 从上一列来</text>
+		<text x={(ICX[0] + R.hpill.w / 2 + IX[1]) / 2} y={R.hpill.y + R.hpill.h / 2 - 9} class="h-t">h 从上一列来</text>
 	{/if}
 
 	<!-- ===================== token 回灌（free-running） ===================== -->
@@ -367,13 +406,22 @@
 		style="stroke-dasharray:1;stroke-dashoffset:{1 - drawBC};opacity:{drawBC > 0 ? 1 : 0}"
 		marker-end="url(#iArB)"
 	/>
+	<path
+		d={feedCD.d}
+		class="link-feed"
+		pathLength="1"
+		style="stroke-dasharray:1;stroke-dashoffset:{1 - drawCD};opacity:{drawCD > 0 ? 1 : 0}"
+		marker-end="url(#iArB)"
+	/>
 
 	<!-- ===================== token 带 ===================== -->
 	{#each Array.from({ length: SLOTS }, (_, i) => i + 1) as j (j)}
 		{@const landed = appearAt(j) <= idx}
 		{@const rawGhost = frame.ghosts.find((g) => g.slot === j) ?? null}
 		{@const ghostHere =
-			rawGhost && (rawGhost.slot === 7 ? lvlB : lvlC) > 0.02 && idx >= 1 ? rawGhost : null}
+			rawGhost && (rawGhost.slot === 7 ? lvlB : rawGhost.slot === 8 ? lvlC : lvlD) > 0.02 && idx >= 1
+				? rawGhost
+				: null}
 		<!-- 刚落地的那一格在这一段里淡入，而不是「啪」一下出现 -->
 		{@const slotOp = landed && appearAt(j) === idx ? Math.min(1, b * 1.4).toFixed(2) : '1'}
 		<g style="opacity:{slotOp}">
@@ -440,6 +488,17 @@
 </svg>
 
 <style>
+	.rb {
+		fill: #eef2ff;
+		stroke: #c7d2fe;
+		stroke-width: 1.1;
+	}
+	.rb-t {
+		font-size: 10px;
+		fill: #4338ca;
+		font-weight: 700;
+		text-anchor: middle;
+	}
 	.infer {
 		width: 100%;
 		height: auto;

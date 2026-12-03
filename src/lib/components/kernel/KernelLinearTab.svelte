@@ -24,8 +24,8 @@
 
 	const CFG = { N: 6, d: 2, causal: true, seed: 7 };
 
-	// 默认 elu+1：过核函数这一步要有可见的数值变化（identity 时 φ(x)=x，前后一样，
-	// 用户 2026-10-30 反馈"φ的前后为什么数值是一样的"）
+	// 默认 elu+1：过核函数这一步要有可见的数值变化 —— identity 时 φ(x)=x，
+	// 前后一模一样，看不出这一步做了什么
 	let phi = $state<PhiKind>('elu1');
 	// svelte-ignore state_referenced_locally
 	let trace = $state<LinearTrace>(computeLinear({ ...CFG, phi }));

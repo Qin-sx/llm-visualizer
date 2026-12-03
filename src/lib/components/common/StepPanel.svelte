@@ -264,7 +264,7 @@
 		return r?.cols.some((c) => c.items.some((t) => t.fillWidth)) ?? false;
 	}
 
-	/** 量一个元素的**内容宽度**：临时把宽度设成 `max-content`，量完立刻改回（同一 tick 内，不会闪）。 */
+	/** 量一个元素的**内容宽度**：先把宽度设成 `max-content`，量完立刻还原（同一 tick 内，不会闪）。 */
 	function contentWidth(el: HTMLElement): number {
 		const prev = el.style.width;
 		el.style.width = 'max-content';
