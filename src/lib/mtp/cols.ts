@@ -27,14 +27,14 @@ export const BOX_H = 428;
  */
 export const R = {
 	chip: { y: 58, h: 38, w: 168 },
-	head: { y: 120, h: 34, w: 212 },
+	head: { y: 120, h: 34, w: 200 },
 	hpill: { y: 180, h: 30, w: 150 },
-	trunk: { y: 236, h: 104, w: 240 },
+	trunk: { y: 236, h: 104, w: 232 },
 	trm: { y: 172, h: 44, w: 232 },
-	mk: { y: 232, h: 34, w: 200 },
-	cat: { y: 282, h: 18, w: 244 },
+	mk: { y: 232, h: 34, w: 196 },
+	cat: { y: 282, h: 18, w: 236 },
 	rms: { y: 316, h: 30, w: 112, gap: 12 },
-	emb: { y: 372, h: 34, w: 194 },
+	emb: { y: 372, h: 34, w: 186 },
 	tok: { y: 430, h: 32, w: 118 }
 };
 
@@ -45,17 +45,16 @@ export const FOOT_Y = 500;
 /** 训练视图底部的通栏（放 teacher forcing 的说明与总损失） */
 export const BAR = { x: 168, y: 592, w: 864, h: 38 };
 
-/** 起草图（InferDraft）的画布高：三列 + token 带 */
+/** 起草图（InferDraft）的画布高：四列 + token 带 */
 export const DR = { ih: 600 };
 
 /**
- * 推理视图被拆成**三张各管一段的图**，每张有自己的画布、自己的动画、自己的下钻：
+ * 起草与验证各是一张独立的图，每张有自己的画布、自己的动画：
  *
- *   ① InferDraft —— 起草：一次前向出 1 个真 token + 2 个草稿（三列并排 + token 带）
- *   ② InferTarget —— target：主模型自己往下走，**N 个 token 就要 N 次前向**（自回归）
- *   ③ InferVerify —— verify：**N 个 batch，第 k 个比第 k-1 个多一个 token**，逐个比草稿
+ *   ① InferDraft —— 起草：一次前向出 1 个真 token + γ 个草稿（四列并排 + token 带）
+ *   ② InferVerify —— verify：**N 个 batch，第 k 个比第 k-1 个多一个 token**，逐个比草稿
  *
- * 三件事的性质完全不同（叠加 / 自回归 / 校验），所以不共用一块画布。
+ * 两件事性质不同（叠加 / 校验），所以不共用一块画布。
  */
 export const TF = {
 	w: 1200,
@@ -77,25 +76,25 @@ export const TF = {
 
 export const VF = {
 	w: 1200,
-	ih: 402,
+	ih: 560,
 	/** 每条 batch 一行：浅底容器 + 标题，容器里一格一枚 token */
 	labelX: 56,
 	cellX0: 130,
-	cellW: 186,
-	cellGap: 10,
+	cellW: 168,
+	cellGap: 8,
 	laneY0: 58,
 	laneGap: 140,
 	chipH: 26,
 	tokH: 38,
 	tokY: 34,
 	roleY: 88,
-	stripW: 620,
+	stripW: 748,
 	stripH: 112,
 	/** 右侧结论 */
-	verdictX: 760,
+	verdictX: 872,
 	/** 底部说明 */
-	noteY: 348,
-	noteY2: 374
+	noteY: 496,
+	noteY2: 522
 };
 
 /** 列间空档：h 折线的竖向段走在里面 */
@@ -116,13 +115,52 @@ export function hLink(fromX: number, fromY: number, col: number): { d: string } 
 }
 
 /**
- * 推理视图：采出来的 token 绕到下一列底部当输入。
+ * 起草图：采出来的 token 绕到下一列底部当输入。
  * 走廊 y=492 夹在 token 底边（462）与 token 带顶边（520）之间，不回穿任何盒子。
  */
 export function feedPath(fromX: number, toCol: number, lane = 492): { d: string; lane: number } {
 	const y0 = R.chip.y + R.chip.h - 2;
 	const guard = COL_X[toCol] - 20;
 	const target = CX[toCol];
+	const tip = R.tok.y + R.tok.h;
+	return {
+		lane,
+		d:
+			`M${fromX},${y0} H${guard - 14} Q${guard},${y0} ${guard},${y0 + 14} ` +
+			`V${lane - 14} Q${guard},${lane} ${guard + 14},${lane} ` +
+			`H${target - 14} Q${target},${lane} ${target},${lane - 14} ` +
+			`V${tip}`
+	};
+}
+
+/* ------------------------------------------------------------------ *
+ * 起草图的**四列**（主模型 + 起草 1/2/3）
+ * 与三列的 COL_X 互不影响。252 × 4 + 44 × 3 = 1140，左右各留 30。
+ * ------------------------------------------------------------------ */
+export const IX = [30, 326, 622, 918];
+export const IW = 252;
+export const ICX = IX.map((x) => x + IW / 2);
+export const IK = ['#4f46e5', '#0284c7', '#7c3aed', '#0d9488'];
+
+/** 列间空档中点：h 折线的竖向段走在里面 */
+export const IGAP_X = (col: number) => IX[col] - 22;
+
+/** 左 RMSNorm 的左边中点（h 折线的落点） */
+export const ILEFT_RMS_X = (col: number) =>
+	ICX[col] - (R.rms.w + R.rms.gap) / 2 - R.rms.w / 2;
+
+/** 四列版的 h 折线：先横到列间空档 → 竖到 RMSNorm 中线 → 横到它的左边缘。 */
+export function hLinkI(fromX: number, fromY: number, col: number): { d: string } {
+	return {
+		d: `M${fromX},${fromY} H${IGAP_X(col)} V${R.rms.y + R.rms.h / 2} H${ILEFT_RMS_X(col)}`
+	};
+}
+
+/** 四列版的 token 回灌：走廊 y=492 夹在 token 底边与 token 带顶边之间。 */
+export function feedPathI(fromX: number, toCol: number, lane = 492): { d: string; lane: number } {
+	const y0 = R.chip.y + R.chip.h - 2;
+	const guard = IX[toCol] - 20;
+	const target = ICX[toCol];
 	const tip = R.tok.y + R.tok.h;
 	return {
 		lane,

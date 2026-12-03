@@ -251,7 +251,7 @@
 
 		<path d={`M${CX[col]},${R.cat.y} V${R.mk.y + R.mk.h}`} class="link" marker-end="url(#tAr)" />
 		<rect x={CX[col] - R.cat.w / 2} y={R.cat.y} width={R.cat.w} height={R.cat.h} rx="9" class="cat" />
-		<text x={CX[col]} y={R.cat.y + 13} class="cat-t">concat 两个 RMSNorm 的输出 → 2d</text>
+		<text x={CX[col]} y={R.cat.y + 13} class="cat-t">两路归一化后拼接 → 2d</text>
 
 		{@const rxL = CX[col] - (R.rms.w + R.rms.gap) / 2}
 		{@const rxR = CX[col] + (R.rms.w + R.rms.gap) / 2}

@@ -246,7 +246,7 @@
 		display: flex;
 		align-items: flex-end;
 		gap: 0.9rem;
-		/* α 与 QKV 必须同一行（用户 2026-10-27 反馈：不需要单独一行） */
+		/* α 与 QKV 保持同一行，不单独占一行 */
 		flex-wrap: nowrap;
 	}
 	.scroll {

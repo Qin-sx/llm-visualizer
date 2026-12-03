@@ -109,7 +109,7 @@ export const DEFAULT_FFN_BY_KIND: Record<LayerKind, string> = {
  *   ① **序列更长**（8 而不是 6）—— 压缩要有历史可压；
  *   ② **全 MoE**（没有 dense 层），前两层是纯 SWA 层。
  *
- * **三个"128/4"是怎么缩的**（用户定的）：真实的压缩比 `4` → `2`、`128` → `4`，
+ * **三个"128/4"是怎么缩的**：真实的压缩比 `4` → `2`、`128` → `4`，
  * 滑窗 `128` → `4`。这样 8 个 token 下：CSA 压出 4 条、HCA 压出 2 条
  * （**方向不能反**：CSA 压得轻、条目多；HCA 压得狠、条目少）。
  *
@@ -200,7 +200,7 @@ export const REAL_V4_FLASH = {
 	num_shared_experts: 1,
 	top_k: 6,
 	vocab_size: 129280,
-	// mHC：4 条并行残差流、Sinkhorn 迭代 20 次、eps 1e-6（config.json 与 sglang 默认一致）
+	// mHC：4 条并行残差流、Sinkhorn 迭代 20 次、eps 1e-6（与 config.json 的默认值一致）
 	hc_mult: 4,
 	hc_sinkhorn_iters: 20,
 	hc_eps: 1e-6,

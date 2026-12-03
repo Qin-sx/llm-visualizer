@@ -5,14 +5,14 @@
 	import { VF } from '$lib/mtp/cols';
 
 	/**
-	 * 第三张图：**verify 的 N 个 batch**。
+	 * verify 图：**N 个 batch，逐层加一个 token**。
 	 *
 	 * 第 k 个 batch 比第 k−1 个多一个 token，只多验一格：
 	 *   batch 1 = [已落地, 草稿1]        → 验草稿1
 	 *   batch 2 = [已落地, 草稿1, 草稿2] → 验草稿2（草稿1 的结果上一行已经给过）
 	 *
 	 * 每格上方是「主干在这个位置给出的词」，下面是草稿自己写的词，✓/✗ 就是两者的对照。
-	 * 和另外两张图没有一块共用：画布、坐标、动画各是各的。
+	 * 和起草图没有一块共用：画布、坐标、动画各是各的。
 	 */
 	let {
 		phase,
@@ -29,7 +29,8 @@
 
 	const b = $derived(Math.max(0, Math.min(1, progress)));
 	const ramp = (t: number, span = 0.1) => Math.max(0, Math.min(1, (b - t) / span));
-	const r = (t: number, span = 0.1) => (idx === 3 ? ramp(t, span) : idx > 3 ? 1 : 1);
+	/** 停在这一段的起点时也要看得见整张图：底子给到 0.78，播放时再逐格压深到 1 */
+	const r = (t: number, span = 0.1) => (idx === 3 ? 0.78 + 0.22 * ramp(t, span) : idx > 3 ? 1 : 1);
 	/** 还没讲到这一段时整张图淡显（静态），讲到才逐格长 */
 	const before = $derived(idx < 3);
 
@@ -149,11 +150,19 @@
 		{/each}
 
 		<!-- 这一行的结论 -->
-		<text x={VF.verdictX} y={ly + 58} class="verdict" class:bad={lane.k === 1} style="opacity:{r(0.24 + lane.k * 0.36, 0.14)}">
-			{#if lane.k < round.drafts.length - 1 || round.verdicts[lane.k] === 'accept'}
+		<text
+			x={VF.verdictX}
+			y={ly + 58}
+			class="verdict"
+			class:bad={round.verdicts[lane.k] !== 'accept'}
+			style="opacity:{r(0.24 + lane.k * 0.36, 0.14)}"
+		>
+			{#if round.verdicts[lane.k] === 'accept'}
 				✓ 收下草稿「{round.drafts[lane.k]}」
-			{:else}
+			{:else if round.verdicts.slice(0, lane.k).every((v) => v === 'accept')}
 				✗ 草稿「{round.drafts[lane.k]}」没对上 → 从这里截断
+			{:else}
+				✗ 草稿「{round.drafts[lane.k]}」不用比了 → 前面已经截断
 			{/if}
 		</text>
 	{/each}

@@ -2,7 +2,7 @@
 
 可插拔地拆解大模型的**注意力**与 **MoE** 内部机制 —— 按代表模型（DeepSeek R1 / V4-Flash /
 GLM-5.3-Flash / Qwen3.8）的结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看。另有五条平行的线：
-**扩散模型 / 内核机制（FlashAttention 与执行调度）/ 并行机制（TP 切分）/ 硬件机制 / 投机解码（MTP）**。
+**扩散模型 / 内核机制（FlashAttention 与执行调度）/ 并行机制（TP 切分）/ 硬件机制 / 投机解码**。
 
 > 讲的是**机制**，不是知识：维度按所选模型的结构等比缩小，权重是固定 seed 的随机值。
 
@@ -121,7 +121,7 @@ src/lib/
                kernel/         内核机制：分块调度网格、Linear vs MHA 画布
                parallel/       并行机制：TP 切分画布、all-reduce、rank 泳道
                hardware/       硬件机制：芯片解剖、规格表、图集
-               speculative/    投机解码：MTP 训练 / 推理图
+               speculative/    投机解码：一页只讲谱系 —— 七站对照（时间轨 + 起草/验证两张注意力矩阵）
   overlays/    并行 / 量化标注（只留接口，尚未实现）
 src/routes/    主页面（模型机制）+ diffusion / kernel / parallel / hardware / speculative / licenses
 scripts/verify.ts   端到端校验

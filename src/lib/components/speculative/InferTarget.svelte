@@ -73,6 +73,12 @@
 	</defs>
 
 	<g style="opacity:{before ? 0.2 : 1}">
+	<!-- 这张图只画「当前这一轮」：轮次一换，链上的词整条换掉 -->
+	<g style="opacity:{r(0.0, 0.16)}">
+		<rect x={TF.x0 - 16} y={14} width={122} height={22} rx="11" class="rb" />
+		<text x={TF.x0 + 45} y={29} class="rb-t">第 {roundIdx + 1} 轮 / 共 {ROUNDS.length} 轮</text>
+	</g>
+
 	<!-- 已落地的那一格（输入） -->
 	<g style="opacity:{r(0.02, 0.16)}">
 		<rect x={xTok1} y={Y} width={TF.tokW} height={TF.tokH} rx="8" class="tk done" />
@@ -183,6 +189,17 @@
 	.cap {
 		font-size: 10.5px;
 		fill: #94a3b8;
+		text-anchor: middle;
+	}
+	.rb {
+		fill: #eef2ff;
+		stroke: #c7d2fe;
+		stroke-width: 1.1;
+	}
+	.rb-t {
+		font-size: 10.5px;
+		fill: #4338ca;
+		font-weight: 700;
 		text-anchor: middle;
 	}
 	.cap-strong {

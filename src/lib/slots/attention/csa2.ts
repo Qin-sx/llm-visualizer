@@ -1157,7 +1157,7 @@ function csa2IndexerSteps(trace: Csa2Trace, w: Csa2Weights, cfg: ModelConfigLike
 			label: `**Hierarchical Sparse Indexer：建候选池**——第 ${plan.kvSrc + 1} 层扫完全量后，按块取**块内最大分数**选 top-${cfg.candidate_topk_blocks} 块（每块 ${bs} 条 = 共 ${(cfg.candidate_topk_blocks ?? 1) * bs} 个候选位置）。后续 Reindex 层**只在池里打分**——深层 indexer 的成本从此与上下文长度无关`,
 			formula: '\\text{pool}=\\mathrm{top\\text{-}blocks}\\!\\left(\\max_{e\\in\\text{block}} I_{i,e}\\right)',
 			tensors: [
-				// 来源：打分矩阵 I（上一步 indexer-logits 的产物）——让块级最大分"从哪来"一眼可见
+				// 输入取自上一步的打分矩阵 I（indexer-logits），画出来是为了让块级最大分「从哪来」一眼可见
 				{
 					name: `${prefix}-candidate-src`,
 					kind: 'matrix' as const,
