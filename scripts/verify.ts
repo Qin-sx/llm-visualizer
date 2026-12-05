@@ -20,11 +20,30 @@ import {
 } from '../src/lib/kernels/program';
 import { listFlows, getFlow, getSemantics, listImplementationsFor, resolvePlugin } from '../src/lib/core/registry';
 import { matRefsOf } from '../src/lib/core/overview';
-import { CONFIG, MODELS, REAL_R1, REAL_QWEN3_8, REAL_V4_1, REAL_V4_FLASH, QWEN3_8_MODEL, R1_MODEL, V4_1_FLASH_MODEL, V4_FLASH_MODEL, attnIdFor, pluginsOf } from '../src/lib/model/config';
+import {
+	CONFIG,
+	MODELS,
+	GLM_CFG,
+	GLM_FLASH_MODEL,
+	REAL_GLM,
+	REAL_R1,
+	REAL_QWEN3_8,
+	REAL_V4_1,
+	REAL_V4_FLASH,
+	QWEN3_8_MODEL,
+	R1_MODEL,
+	V4_1_FLASH_MODEL,
+	V4_FLASH_MODEL,
+	attnIdFor,
+	pluginsOf
+} from '../src/lib/model/config';
 import { buildOverviewItems, itemKeys, refKey } from '../src/lib/core/overview';
 import { DIFFUSION_MODELS } from '../src/lib/diffusion';
 import { allNodes, dimAnchor, edgePoints, nodeIndex, overlaps, textWidth } from '../src/lib/arch/layout';
 import { buildLlmPoster } from '../src/lib/arch/posters/llm';
+import { buildParallelPoster } from '../src/lib/arch/posters/parallel';
+import { buildCpPoster } from '../src/lib/arch/posters/cp';
+import { ENGINES_POSTER } from '../src/lib/arch/posters/engines';
 import {
 	animationUnits,
 	progressOf,
@@ -55,9 +74,19 @@ import type { MlaAbsorbTrace } from '../src/lib/slots/attention/absorb';
 import type { HybridTrace } from '../src/lib/slots/attention/hybrid';
 import type { GdnTrace, GdnWeights } from '../src/lib/slots/attention/gdn';
 import type { GattnTrace, GattnWeights } from '../src/lib/slots/attention/gattn';
+import type { GlmDsaTrace, GlmDsaWeights } from '../src/lib/slots/attention/glm-dsa';
+import type { KdaTrace, KdaWeights } from '../src/lib/slots/attention/kda';
 import type { Step, MatRef } from '../src/lib/core/types';
 import type { MoeTrace, MoeWeights } from '../src/lib/slots/ffn-moe/deepseek-moe';
-import { PARALLEL_CFG, TP_CHOICES, headsPerRank, moeInterPerRank } from '../src/lib/parallel/config';
+import {
+	CP_CFG,
+	CP_CHOICES,
+	PARALLEL_CFG,
+	TP_CHOICES,
+	headsPerRank,
+	moeInterPerRank
+} from '../src/lib/parallel/config';
+import { CP_PHASES, buildCpProgram, buildDecodeCp, buildPrefillCp } from '../src/lib/parallel/cp';
 import {
 	attnParams,
 	attnParamsFull,
@@ -182,11 +211,15 @@ function assertCellSizes(steps: Step[], label: string) {
 	for (const step of steps) {
 		for (const t of step.tensors) {
 			if (t.kind === 'matmul') {
-				// 与 `MatmulView` 同一份判定：按 A/B/C 的**总列数**取预算（三块是左右排着的）
-				const size = matmulCellSize(
-					(t.a.shape[1] ?? 1) + (t.b.shape[1] ?? 1) + (t.out.shape[1] ?? 1),
-					t.row !== undefined
-				);
+				// 与 `MatmulView` 同一份判定：按 A/B/C 的**总列数**取预算（三块是左右排着的）。
+				// 视图上显式写了 `cellSize` 就以它为准——否则"公式算出来够大"会掩盖
+				// "数据里硬写了 18px、整页没有数字"这种情况。
+				const size =
+					t.cellSize ??
+					matmulCellSize(
+						(t.a.shape[1] ?? 1) + (t.b.shape[1] ?? 1) + (t.out.shape[1] ?? 1),
+						t.row !== undefined
+					);
 				if (size < tightest) {
 					tightest = size;
 					tightestDesc = `${t.a.shape.join('×')} @ ${t.b.shape.join('×')} = ${t.out.shape.join('×')}`;
@@ -194,7 +227,7 @@ function assertCellSizes(steps: Step[], label: string) {
 			} else if (t.kind === 'transform') {
 				// 变换视图的格子尺寸也是"渲染与校验共用一份"（链尾多一段时会按列数缩小）
 				const cols = t.input.data?.[0]?.length ?? 1;
-				const size = transformCellSize(cols, t.row !== undefined, !!t.tail);
+				const size = t.cellSize ?? transformCellSize(cols, t.row !== undefined, !!t.tail);
 				if (size < tightest) {
 					tightest = size;
 					tightestDesc = `${step.id}/${t.name}（变换 ${t.input.shape.join('×')}）`;
@@ -529,7 +562,11 @@ if (lookup?.kind === 'lookup') {
 }
 
 console.log('\n[LM Head]');
-const headStep = demo.steps[headSeg!.from];
+// LM Head 段有两步（最终归一化 → 词表投影），取带矩阵乘的那一步
+const headStep = demo.steps
+	.slice(headSeg!.from, headSeg!.to + 1)
+	.find((s) => s.tensors.some((t) => t.kind === 'matmul'))!;
+assert(!!headStep, 'LM Head 段里有一步是矩阵乘（词表投影）');
 const headMm = headStep.tensors.find((t) => t.kind === 'matmul');
 assert(!!headMm, 'LM Head 用矩阵乘视图');
 if (headMm?.kind === 'matmul') {
@@ -1290,7 +1327,9 @@ console.log('\n[播放器单步]');
 		['V4.1-C1-I', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 6 })],
 		['V4.1-C1-Ru', buildLlmFlow({ modelId: 'v4.1-flash', attnId: '', ffnId: 'auto', layer: 7 })],
 		['Qwen3.8-GDN', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 0 })],
-		['Qwen3.8-GAttn', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 3 })]
+		['Qwen3.8-GAttn', buildLlmFlow({ modelId: 'qwen3.8', attnId: '', ffnId: 'auto', layer: 3 })],
+		['GLM-KDA', buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer: 0 })],
+		['GLM-DSA', buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer: 3 })]
 	];
 	for (const [label, d] of walkFlows) {
 		const zero = d.steps.filter((s) => stepDurationMs(s) <= 0).map((s) => s.id);
@@ -1400,12 +1439,14 @@ console.log('\n[并行动画：每格耗时一致]');
 			)
 		);
 		assert(ok, `${id}：进度按工作量反比缩放 → 每格耗时一致`);
-		const half = units[0].map((t) => progressOf(t, units, 0.5));
+		// 小的那个恰好在 r = works[small]/maxWork 时填满，大的那时还没完——按实际工作量算。
 		const small = works.indexOf(Math.min(...works));
+		const rDone = works[small] / maxWork;
+		const atDone = units[0].map((t) => progressOf(t, units, rDone));
 		assert(
-			half[small] === 1 && half.some((p, i) => i !== small && p < 1),
-			`${id}：工作量小的先做完（一半进度时 ${works[small]} 格的那个已 100%，另一个才 ${Math.round(
-				half[works.findIndex((w) => w === maxWork)] * 100
+			atDone[small] === 1 && atDone.some((p, i) => i !== small && p < 1),
+			`${id}：工作量小的先做完（进度到 ${Math.round(rDone * 100)}% 时 ${works[small]} 格的那个已 100%，另一个才 ${Math.round(
+				atDone[works.findIndex((w) => w === maxWork)] * 100
 			)}%）`
 		);
 	}
@@ -2020,8 +2061,8 @@ console.log('\n[MLA 的「矩阵吸收合并」执行方式]');
 	);
 	assert(
 		ad.nodes.filter((n) => n.tone === 'absorbed').map((n) => n.id).sort().join(',') ===
-			'kh,q,vh,wbaro,wbaruq',
-		'被改动的环节标成青色：q̄（原 q）、两个折出来的权重、换了来源的 K_h / V_h'
+			'kh,q,qh,vh,wbaro,wbaruq',
+		'被改动的环节标成青色：q̄（原 q）、两个折出来的权重、换了来源的 Q_h / K_h / V_h'
 	);
 	assert(
 		ad.nodes.find((n) => n.id === 'q')!.label === 'q̄',
@@ -4288,8 +4329,8 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 		gdnDemo.steps
 			.filter((s) => s.id.startsWith('gdn-'))
 			.map((s) => s.id)
-			.join(',') === 'gdn-qk,gdn-v,gdn-gates,gdn-pred,gdn-err,gdn-update,gdn-read',
-		'GDN 7 步：qk / v / gates / pred / err / update / read（pred / err / update 三页各是 8 轮循环，token-3 在第 3 轮自然出现）'
+			.join(',') === 'gdn-qkv,gdn-conv,gdn-gates,gdn-pred,gdn-err,gdn-update,gdn-read',
+		'GDN 7 步：qkv / conv / gates / pred / err / update / read（pred / err / update 三页各是 8 轮循环，token-3 在第 3 轮自然出现）'
 	);
 	assert(
 		gattnDemo.steps
@@ -4301,11 +4342,17 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 
 	// ── phase 分组：同行两条链，链间同步、链内先后 ──
 	{
-		const qkStep = gdnDemo.steps.find((s) => s.id === 'gdn-qk');
+		const qkStep = gdnDemo.steps.find((s) => s.id === 'gdn-qkv');
 		const units = qkStep ? animationUnits(qkStep) : [];
 		assert(
-			units.length === 2 && units[0].length === 2 && units[1].length === 2,
-			`gdn-qk：2 个动画单元（投影对 ${units[0]?.length ?? 0} 个先算、RoPE 对 ${units[1]?.length ?? 0} 个后算）——q 与 q_rope 横排相邻、动画链间同步`
+			units.length === 1 && units[0].length === 3,
+			`gdn-qkv：1 个动画单元、3 个视图（Q / K / V 三路投影并行，没有 RoPE）——实测 ${units.length} 单元 / ${units[0]?.length ?? 0} 视图`
+		);
+		const convStep = gdnDemo.steps.find((s) => s.id === 'gdn-conv');
+		const convUnits = convStep ? animationUnits(convStep) : [];
+		assert(
+			convUnits.length === 1 && convUnits[0].length === 4,
+			`gdn-conv：1 个动画单元、4 个视图（滑窗矩阵 + q/k/v 三个竖式共用 \`unit: 'conv'\`）——实测 ${convUnits.length} 单元 / ${convUnits[0]?.length ?? 0} 视图`
 		);
 	}
 	{
@@ -4504,6 +4551,206 @@ console.log('\n[Qwen3.8 混合注意力：GDN / GAttn]');
 	);
 }
 
+console.log('\n[GLM-5.3-Flash：KDA 3 : DSA 1 混合注意力]');
+{
+	// 45 层 = "KDA ×3 → DSA ×1" 交替：真实 34 层 KDA + 11 层 DSA（DSA 在 3/7/11/…/43），
+	// 演示缩成 4 层 = 一个周期，正好是"线性层记、稀疏层查"的最小可见单元。
+	const gm = (layer: number) =>
+		buildLlmFlow({ modelId: 'glm-5.3-flash', attnId: '', ffnId: 'auto', layer });
+	const cfg = GLM_CFG;
+	const S = cfg.seq_len;
+	const qk = cfg.kda_heads! * cfg.kda_head_dim!;
+	const vd = cfg.kda_v_head_dim!;
+	const bound = cfg.kda_gate_lower_bound!;
+
+	console.log('    结构：');
+	assert(
+		GLM_FLASH_MODEL.attnByLayer.join(',') === 'kda,kda,kda,glm-dsa',
+		'layer_types → 逐层 KDA / KDA / KDA / DSA（一个周期；真实 11 × (3×linear → 1×deepseek_sparse) + 1）'
+	);
+	assert(
+		REAL_GLM.kda_layers + REAL_GLM.dsa_layers === REAL_GLM.num_layers &&
+			REAL_GLM.dsa_layers === 11 &&
+			REAL_GLM.num_layers === 45,
+		`真实 45 层 = ${REAL_GLM.kda_layers} KDA + ${REAL_GLM.dsa_layers} DSA（严格 3:1）`
+	);
+	assert(
+		GLM_FLASH_MODEL.attnChoices.length === 0,
+		'GLM 的注意力逐层固定、不给用户选（混合比例是训练出来的，不能改）'
+	);
+	assert(
+		GLM_FLASH_MODEL.ffnByLayer.join(',') === 'dense-ffn,dense-ffn,dense-ffn,deepseek-moe',
+		'真实 first_k_dense_replace: 3 → 前 3 层 dense FFN，第 4 层起 MoE（演示第 4 层就是 MoE）'
+	);
+	assert(
+		GLM_FLASH_MODEL.residual === 'mhc' && cfg.hc_mult === 2 && REAL_GLM.hc_mult === 4,
+		'mHC 残差（真实 hc_mult 4，演示 2 条流）'
+	);
+	assert(
+		GLM_FLASH_MODEL.layerTones?.join(',') === 'blue,blue,blue,purple' &&
+			GLM_FLASH_MODEL.layerTones.length === cfg.num_layers,
+		'层 chip 色调 = KDA 蓝 ×3 / DSA 紫 ×1'
+	);
+	assert(
+		!pluginsOf(R1_MODEL).includes('kda') &&
+			!pluginsOf(R1_MODEL).includes('glm-dsa') &&
+			!pluginsOf(V4_FLASH_MODEL).includes('glm-dsa') &&
+			!pluginsOf(QWEN3_8_MODEL).includes('kda'),
+		'kda / glm-dsa 只给 GLM 分配权重，旧模型连权重都不初始化'
+	);
+
+	const kdaDemo = gm(0);
+	const dsaDemo = gm(3);
+	assert(
+		kdaDemo.trace.layers.map((l) => l.attnId).join(',') === 'kda,kda,kda,glm-dsa',
+		`一次前向里四层各用各的注意力插件（${kdaDemo.trace.layers.map((l) => l.attnId).join(' / ')}）`
+	);
+
+	// ── KDA：线性注意力（无 KV 缓存）───────────────
+	console.log('    KDA（线性）：');
+	assert(
+		kdaDemo.steps
+			.filter((s) => s.id.startsWith('kda-'))
+			.map((s) => s.id)
+			.join(',') ===
+			'kda-qkv,kda-conv,kda-gates,kda-pred,kda-err,kda-update,kda-read',
+		'KDA 的 7 步：Q/K/V 投影 / 短卷积 / 逐通道门控 / 预测 / 误差 / 写回 / 读出'
+	);
+	assert(
+		!kdaDemo.steps.some((s) => s.id.includes('cache')),
+		'KDA 层没有任何 KV cache 步骤——历史全在状态 S 里'
+	);
+
+	const kt = kdaDemo.trace.layers[0].attention as KdaTrace;
+	const kw = initWeights(GLM_FLASH_MODEL).slots['kda'][0] as KdaWeights;
+
+	assert(
+		kw.w_conv.length === cfg.kda_short_conv_kernel_size && kw.w_conv.length === 4,
+		`短卷积 kernel = ${kw.w_conv.length}（真实 short_conv_kernel_size 4）`
+	);
+	assert(
+		kt.convTaps.join(',') === Array.from({ length: S }, (_, t) => Math.min(t, 3)).join(','),
+		`短卷积是因果的：第 t 行只叠 ${kt.convTaps.join('/')} 个历史 tap（最多 4 个 token）`
+	);
+
+	// 门控：α 逐通道（每行 qk 个系数，互不相同）+ 上下界
+	assert(
+		kt.alpha.every((row) => row.length === qk) &&
+			kt.alpha.some((row) => new Set(row.map((v) => v.toFixed(9))).size > 1),
+		`α 是**逐通道**向量（每 token ${qk} 个系数，作用在 S 的每一行）——不是 GDN 那种每头一个标量`
+	);
+	assert(
+		kt.decayG.flat().every((g) => g <= 0) && kt.alpha.flat().every((a) => a > 0 && a <= 1 + 1e-12),
+		'g ≤ 0 → α = exp(g) ∈ (0, 1]：遗忘门只会衰减，不会放大旧状态'
+	);
+	assert(
+		kt.alpha.flat().every((a) => a >= Math.exp(bound) - 1e-12),
+		`α ≥ e^${bound} ≈ ${Math.exp(bound).toFixed(4)}：gate_lower_bound 保证每步至少保留 ${(Math.exp(bound) * 100).toFixed(2)}% 的旧信息`
+	);
+	assert(
+		kt.decayGClipped.flat().every((g) => g >= bound - 1e-12),
+		`衰减对数被夹在 ${bound}：clamp(g, ${bound}) 之后没有任何格子低于下限`
+	);
+
+	// 状态：尺寸与序列长度无关
+	assert(
+		kt.states.length === S + 1 &&
+			kt.states.every((m) => m.length === qk && m[0].length === vd) &&
+			kt.states[0].flat().every((v) => v === 0),
+		`状态 ${S + 1} 帧、每帧 [${qk} × ${vd}]、初始全 0——缓存大小与序列长度无关（真实 64 头 × [128 × 128]）`
+	);
+
+	// delta rule 三段：衰减 → 预测误差 → 写回
+	assert(
+		kt.preScaled.every((m, t) =>
+			m.every((row, i) => row.every((v, j) => Math.abs(v - kt.alpha[t][i] * kt.states[t][i][j]) < 1e-12))
+		),
+		'S̃ = diag(α_t)·S_{t−1}：逐行乘本通道的 α（不是整矩阵乘一个标量）'
+	);
+	assert(
+		kt.errs.every((m, t) =>
+			m[0].every((v, j) => Math.abs(v - (kt.vc[t][j] - kt.preds[t][0][j])) < 1e-9)
+		),
+		'e_t = v_t − S̃ᵀk_t：误差逐元素相减'
+	);
+	assert(
+		kt.states.slice(1).every((st, t) =>
+			st.every((row, i) =>
+				row.every((v, j) => Math.abs(v - (kt.preScaled[t][i][j] + kt.beta[t] * kt.deltas[t][i][j])) < 1e-12)
+			)
+		),
+		'S_t = S̃ + β_t·(k_t⊗e_t)：delta rule 写回与 trace 一致'
+	);
+	assert(
+		kt.out.flat().every(Number.isFinite) &&
+			kt.reads.every((m) => m[0].every(Number.isFinite)) &&
+			kt.beta.every((b) => b > 0 && b < 1),
+		'输出 / 读出全有限，β ∈ (0,1)'
+	);
+
+	// ── DSA：稀疏全局注意力（有 KV 缓存）────────────
+	console.log('    DSA（稀疏全局）：');
+	assert(
+		dsaDemo.steps
+			.filter((s) => s.id.startsWith('dsa-'))
+			.map((s) => s.id)
+			.join(',') === 'dsa-q,dsa-kv,dsa-index-q,dsa-index-score,dsa-attn,dsa-out,dsa-cache',
+		'DSA 的 7 步：Q 低秩 / KV 低秩 / 索引器 Q / 索引器 top-k / 稀疏注意力 / 输出 / 缓存'
+	);
+	assert(
+		dsaDemo.steps.some((s) => s.id === 'dsa-cache'),
+		'DSA 层有 KV cache（与 KDA 层的分界线：3:1 里那"1"才存历史）'
+	);
+
+	const dt = dsaDemo.trace.layers[3].attention as GlmDsaTrace;
+	const dw = initWeights(GLM_FLASH_MODEL).slots['glm-dsa'][3] as GlmDsaWeights;
+	assert(
+		dw.Wuq[0].length === cfg.num_heads! * cfg.qk_nope_head_dim! &&
+			dw.Wa[0].length === cfg.kv_lora_rank,
+		`Q 上投影到 ${cfg.num_heads} 头 × ${cfg.qk_nope_head_dim} 维；KV 只压到 ${cfg.kv_lora_rank} 维潜向量`
+	);
+	assert(
+		cfg.qk_rope_head_dim === 0,
+		'NoPE：这一层没有 RoPE（真实 qk_rope_head_dim 0 / mla_use_nope true）——位置信息由前面 KDA 层的短卷积携带'
+	);
+
+	assert(
+		dt.scores.length === cfg.num_heads &&
+			dt.scores.every((s) => s.length === S && s[0].length === S),
+		`主注意力仍然算满 [${S} × ${S}] 分数矩阵（稀疏的是"用哪些格子"）`
+	);
+	assert(
+		dt.keptPerRow.every((n, i) => n === dt.topkMask[i].reduce((s, v) => s + v, 0)) &&
+			dt.keptPerRow.every((n) => n <= Math.max(2, cfg.index_topk!)),
+		`每行保留数 ≤ max(近邻 2, top-k ${cfg.index_topk})：${dt.keptPerRow.join(' / ')}（真实 index_topk 2048）`
+	);
+	assert(
+		dt.topkMask.every((row, i) => row.every((v, j) => (j > i ? v === 0 : true))),
+		'top-k 只在因果可见范围内挑（j ≤ i），不会把未来 token 选进来'
+	);
+	assert(
+		dt.keptPerRow.every((n, i) => n >= Math.min(i + 1, Math.min(2, S))),
+		'每一行至少保留最近的 2 个（index_kpool_always_select_tail：局部近邻永远有票）'
+	);
+	assert(
+		dt.probs.every((perHead) =>
+			perHead.every((row, i) => {
+				const s = row.reduce((a, b) => a + b, 0);
+				return dt.keptPerRow[i] === 0 ? true : Math.abs(s - 1) < 1e-9;
+			})
+		),
+		'softmax 只在被选中的格子上归一：每行概率和 = 1（未被选的格子概率恰好 0）'
+	);
+	assert(
+		dt.probs.every((perHead) => perHead.every((row, i) => row.every((p, j) => (1 - dt.mask[i][j]) * p === 0))),
+		'掩码外的格子概率严格为 0——DSA 是把 softmax 的输入压成稀疏，而不是事后截断'
+	);
+	assert(
+		dt.out.flat().every(Number.isFinite) && dt.idxLogits.flat().every(Number.isFinite),
+		'索引器打分与输出全有限'
+	);
+}
+
 console.log('\n[确定性]');
 const again = buildLlmFlow({ attnId: 'mha', ffnId: 'auto', layer: MOE_LAYER });
 assert(
@@ -4687,6 +4934,392 @@ console.log('\n[并行机制：时间轴与播放器]');
 	}
 }
 
+console.log('\n[并行机制：总图 poster 与图↔动画联动]');
+/*
+ * 并行页的总图和模型 / 扩散页共用 `Poster.svelte`，但画法照 Megatron-LM Fig.3：
+ * 左虚框 = 列并行（X → 竖条 f → 每条 lane 各算一份），右虚框 = 行并行
+ * （部分和 → 竖条 g → 输出）。手调坐标最容易翻车的是几何（压框、连线悬空、
+ * 标题撑出框）和联动断头（picks 指向不存在的阶段 / 某阶段图上不亮），
+ * 所以两种机制 × 两档 TP 各跑一遍。
+ */
+for (const kind of ['attention', 'moe'] as const) {
+	for (const tp of TP_CHOICES) {
+		const tag = `并行图·${kind} TP=${tp}`;
+		const spec = buildParallelPoster({ kind, tp, cfg: PARALLEL_CFG });
+		const nodes = allNodes(spec);
+		const prog = buildParallelProgram(
+			kind,
+			tp,
+			PARALLEL_CFG,
+			buildAttentionTp(PARALLEL_CFG, tp),
+			buildMoeTp(PARALLEL_CFG, tp)
+		);
+		const box = (id: string) => {
+			const n = nodes.find((x) => x.id === id);
+			assert(!!n, `${tag}：有 ${id} 这个框`);
+			return n!;
+		};
+
+		// 1) 画布、id 唯一、全部在画布内
+		assert(spec.width > 0 && spec.height > 0, `${tag}：画布 ${spec.width}×${spec.height}`);
+		const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+		assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+		for (const n of nodes)
+			assert(
+				n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height,
+				`${tag}：框 ${n.id} 在画布内（${n.x},${n.y} ${n.w}×${n.h} / ${spec.width}×${spec.height}）`
+			);
+		for (const g of spec.groups)
+			assert(
+				g.x >= 0 && g.y >= 0 && g.x + g.w <= spec.width && g.y + g.h <= spec.height,
+				`${tag}：分组 ${g.id} 在画布内`
+			);
+
+		// 2) 主框两两不重叠
+		for (let i = 0; i < spec.nodes.length; i++)
+			for (let j = i + 1; j < spec.nodes.length; j++)
+				assert(!overlaps(spec.nodes[i], spec.nodes[j], 0), `${tag}：${spec.nodes[i].id} 与 ${spec.nodes[j].id} 不重叠`);
+
+		// 3) 两个虚框：列并行装"各卡在算的东西"，行并行装"部分和 + g + 输出"
+		assert(spec.groups.length === 2, `${tag}：两个虚框（实际 ${spec.groups.length}）`);
+		const [col, row] = spec.groups;
+		assert(col.id === 'col-parallel' && row.id === 'row-parallel', `${tag}：左列并行 / 右行并行`);
+		assert(col.x + col.w <= row.x, `${tag}：列并行在左，行并行在右`);
+		const inside = (n: { x: number; y: number; w: number; h: number }, g: typeof col) =>
+			n.x >= g.x && n.x + n.w <= g.x + g.w && n.y >= g.y && n.y + n.h <= g.y + g.h;
+		const laneCards = nodes.filter((n) => /^r\d+-\d+$/.test(n.id));
+		const partCards = nodes.filter((n) => /^b\d+$/.test(n.id));
+		assert(laneCards.length > 0 && partCards.length === tp, `${tag}：每条 lane 都有部分和卡`);
+		assert(laneCards.every((n) => inside(n, col)), `${tag}：各卡的框都在"列并行"虚框里`);
+		assert(partCards.every((n) => inside(n, row)), `${tag}：部分和框都在"行并行"虚框里`);
+		assert(inside(box('f'), col) && inside(box('x'), col), `${tag}：X 与竖条 f 在列并行框内`);
+		assert(inside(box('g'), row) && inside(box('out'), row), `${tag}：竖条 g 与输出在行并行框内`);
+
+		// 4) TP 条 lane，每条 lane 一行、从左到右排开
+		const rowIds = [...new Set(laneCards.map((n) => Number(n.id.slice(1).split('-')[0])))].sort((a, b) => a - b);
+		assert(rowIds.length === tp, `${tag}：lane 数 = TP 度（实际 ${rowIds.length}）`);
+		for (const r of rowIds) {
+			const cards = laneCards.filter((n) => n.id.startsWith(`r${r}-`)).sort((a, b) => a.x - b.x);
+			const least = kind === 'moe' ? 4 : 8;
+			assert(cards.length >= least, `${tag}：lane ${r} 上至少 ${least} 个框（实际 ${cards.length}）`);
+			// lane 是"一段竖着排的小框"（Q/K/V 叠三行 + ⊗ → Softmax → ⊗），
+			// 所以只要求整体从左到右铺开、彼此不压，不要求同一 y
+			assert(
+				cards.every((n, i) => i === 0 || n.x >= cards[i - 1].x),
+				`${tag}：lane ${r} 的框从左到右排开`
+			);
+			for (let i = 0; i < cards.length; i++)
+				for (let j = i + 1; j < cards.length; j++)
+					assert(!overlaps(cards[i], cards[j], 0), `${tag}：lane ${r} 的 ${cards[i].id} / ${cards[j].id} 不重叠`);
+			assert(partCards.some((n) => n.id === `b${r}`), `${tag}：lane ${r} 有对应的部分和卡`);
+		}
+
+		// 5) 竖条 f / g 横跨所有 lane：切一次喂给每张卡，合并一次收齐所有部分和
+		const f = box('f');
+		const g = box('g');
+		const out = box('out');
+		const firstCardX = Math.min(...laneCards.map((n) => n.x));
+		const laneTop = Math.min(...laneCards.map((n) => n.y));
+		const laneBottom = Math.max(...laneCards.map((n) => n.y + n.h));
+		const partRight = Math.max(...partCards.map((n) => n.x + n.w));
+		assert(box('x').x + box('x').w < f.x && f.x + f.w < firstCardX, `${tag}：X → 竖条 f → 各卡 从左到右排开`);
+		assert(f.y <= laneTop && f.y + f.h >= laneBottom, `${tag}：竖条 f 横跨所有 lane`);
+		assert(partRight < g.x && g.x + g.w < out.x, `${tag}：部分和 → 竖条 g → 输出 从左到右排开`);
+		assert(g.y <= laneTop && g.y + g.h >= laneBottom, `${tag}：竖条 g 横跨所有 lane（一次 all-reduce）`);
+
+		// 6) 连线：端点落在框边、折点不穿框（悬空线是最难发现的手调错误）
+		const byId = nodeIndex(spec);
+		const onEdge = (pt: [number, number]) => {
+			const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+			return nodes.some((r) => {
+				const [x, y] = pt;
+				const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+				const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+				return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+			});
+		};
+		for (const [i, e] of spec.edges.entries()) {
+			const pts = edgePoints(e, byId);
+			const name = e.from && e.to ? `${e.from}→${e.to}` : `#${i}`;
+			assert(pts.length >= 2, `${tag}：连线 ${name} 至少 2 个点`);
+			assert(onEdge(pts[0]), `${tag}：连线 ${name} 起点接在框边（${pts[0].join(',')}）`);
+			assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${name} 终点接在框边（${pts[pts.length - 1].join(',')}）`);
+			for (const pt of pts.slice(1, -1)) {
+				const hit = nodes.find(
+					(r) => pt[0] > r.x + 1 && pt[0] < r.x + r.w - 1 && pt[1] > r.y + 1 && pt[1] < r.y + r.h - 1
+				);
+				assert(!hit, `${tag}：连线 ${name} 的折点 ${pt.join(',')} 不落在 ${hit?.id} 里`);
+			}
+		}
+
+		// 7) 标题放得下（卡片字号更小，按自己的 fontSize 估）
+		const tooWide = nodes
+			.filter((n) => textWidth(n.title, n.fontSize ?? 15.5) > n.w - 16)
+			.map((n) => n.id);
+		assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.join(', ') + '）' : ''}`);
+
+		// 8) picks 必须指向真实阶段，且每个阶段都有框能点亮（漏一个，播到那里图就不动）
+		const phaseIds = new Set(prog.phases.map((p) => p.id));
+		for (const n of nodes)
+			for (const id of n.picks ?? []) assert(phaseIds.has(id), `${tag}：框 ${n.id} 的 picks「${id}」是真实阶段`);
+		const covered = new Set(nodes.flatMap((n) => n.picks ?? []));
+		const missing = prog.phases.filter((p) => !covered.has(p.id)).map((p) => p.id);
+		assert(missing.length === 0, `${tag}：每个阶段都有框能点亮（缺：${missing.join(', ')}）`);
+
+		// 9) 同一阶段在每条 lane 上亮**同样多**的框 = "各卡在做同一件事"
+		// （MoE 的激活阶段同时点亮 SiLU 和它吐出的 H_r，所以不写死"恰好一个"）
+		const lanePhases = laneCards.filter((n) => n.id.startsWith('r0-')).flatMap((n) => n.picks ?? []);
+		for (const pid of new Set(lanePhases)) {
+			const per = rowIds.map((r) => laneCards.filter((n) => n.id.startsWith(`r${r}-`) && n.picks?.includes(pid)).length);
+			assert(
+				per.every((c) => c === per[0]) && per[0] >= 1,
+				`${tag}：阶段 ${pid} 在每条 lane 上亮同样多的框（${per.join('/')}）`
+			);
+		}
+
+		// 9.5) 带下标的框必须写自己那张卡的下标：TP>1 时两条 lane 不能都写 ₀
+		// （曾经踩过：两条 lane 都渲染成 rank 0 的 [0]，图看起来"两张卡算的是同一份"）
+		const SUBS = ['₀', '₁', '₂', '₃'];
+		if (tp > 1) {
+			for (const n of laneCards) {
+				const r = Number(n.id.slice(1).split('-')[0]);
+				const mine = SUBS[r];
+				const others = SUBS.filter((sv, i) => i !== r);
+				if (SUBS.some((sv) => n.title.includes(sv))) {
+					assert(n.title.includes(mine), `${tag}：${n.id} 标题用本卡下标 ${mine}（${n.title}）`);
+					assert(
+						others.every((sv) => !n.title.includes(sv)),
+						`${tag}：${n.id} 标题不含别的卡的下标（${n.title}）`
+					);
+				}
+				const m = n.sub?.match(/\[(\d)\]/);
+				if (m) assert(Number(m[1]) === r, `${tag}：${n.id} 的下标参数是本卡 ${r}（${n.sub}）`);
+			}
+			for (const n of partCards) {
+				const r = Number(n.id.slice(1));
+				assert(n.title.includes(SUBS[r]), `${tag}：${n.id} 部分和框用本卡下标（${n.title}）`);
+			}
+		}
+
+		// 10) 部分和阶段每条 lane 也正好一个：行并行里"每卡各算一份"
+		for (const pid of new Set(partCards.flatMap((n) => n.picks ?? []))) {
+			const per = partCards.filter((n) => n.picks?.includes(pid)).length;
+			assert(per === tp, `${tag}：部分和阶段 ${pid} 每条 lane 一个框（${per}/${tp}）`);
+		}
+
+		// 11) g 就是 all-reduce：它亮的那一步必须是通信阶段
+		const arId = kind === 'moe' ? 'moe-all-reduce' : 'all-reduce';
+		assert(g.picks?.includes(arId), `${tag}：竖条 g 对应 ${arId}`);
+		assert(
+			(kind === 'moe' ? 'moe-combine' : 'all-reduce') === out.picks?.[0],
+			`${tag}：输出框对应流程最后一步`
+		);
+	}
+}
+
+
+console.log('\n[上下文并行：PCP 切 token / DCP 切 KV 位置]');
+/*
+ * CP 和 TP 最容易讲混的地方是"切完之后要不要 all-reduce"：
+ *   - TP 切权重，每卡算的是**同一个和的一部分** → 结尾必须 all-reduce；
+ *   - PCP 切 token，每卡算的是**不同的输出行** → 结尾不需要 all-reduce，只要 K/V all-gather；
+ *   - DCP 切 KV 位置，每卡只看到一部分 key（softmax 不完整）→ 留 partial O + LSE，一次 a2a 精确合并。
+ * 所以这里既查图（几何 / 连线 / picks 覆盖阶段），也查数（分片合并是否与全量逐位相同）。
+ */
+{
+	const SEQ = CP_CFG.seq_len;
+	const allPos = Array.from({ length: SEQ }, (_, i) => i);
+
+	const CASES = [
+		{ kind: 'pcp' as const, strategy: 'zigzag' as const },
+		{ kind: 'pcp' as const, strategy: 'interleave' as const },
+		{ kind: 'dcp' as const, strategy: 'zigzag' as const }
+	];
+	for (const { kind, strategy } of CASES) {
+		for (const cp of CP_CHOICES) {
+			const tag =
+				kind === 'pcp' ? `CP图·pcp/${strategy} CP=${cp}` : `CP图·dcp CP=${cp}`;
+			const spec = buildCpPoster({ kind, cp, cfg: CP_CFG, strategy });
+			const prog = buildCpProgram(kind, cp, CP_CFG, strategy);
+			const nodes = allNodes(spec);
+			const byId = nodeIndex(spec);
+
+			// 1) 画布、id、越界
+			assert(spec.width > 0 && spec.height > 0, `${tag}：画布 ${spec.width}×${spec.height}`);
+			const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+			assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+			for (const n of nodes)
+				assert(
+					n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height,
+					`${tag}：框 ${n.id} 在画布内（${n.x},${n.y} ${n.w}×${n.h} / ${spec.width}×${spec.height}）`
+				);
+			for (const g of spec.groups)
+				assert(
+					g.x >= 0 && g.y >= 0 && g.x + g.w <= spec.width && g.y + g.h <= spec.height,
+					`${tag}：分组 ${g.id} 在画布内`
+				);
+
+			// 2) 两两不重叠
+			for (let i = 0; i < spec.nodes.length; i++)
+				for (let j = i + 1; j < spec.nodes.length; j++)
+					assert(
+						!overlaps(spec.nodes[i], spec.nodes[j], 0),
+						`${tag}：${spec.nodes[i].id} 与 ${spec.nodes[j].id} 不重叠`
+					);
+
+			// 3) 文字放得下
+			const tooWide = nodes
+				.filter((n) => textWidth(n.title, n.fontSize ?? 15.5) > n.w - 16)
+				.map((n) => n.id);
+			assert(tooWide.length === 0, `${tag}：标题都放得下${tooWide.length ? '（溢出：' + tooWide.join(', ') + '）' : ''}`);
+
+			// 4) 连线端点落在框边、折点不穿框
+			const onEdge = (pt: [number, number]) => {
+				const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+				return nodes.some((r) => {
+					const [x, y] = pt;
+					const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+					const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+					return (
+						((near(x, r.x) || near(x, r.x + r.w)) && inY) ||
+						((near(y, r.y) || near(y, r.y + r.h)) && inX)
+					);
+				});
+			};
+			for (const [i, e] of spec.edges.entries()) {
+				const pts = edgePoints(e, byId);
+				const name = e.from && e.to ? `${e.from}→${e.to}` : `#${i}`;
+				assert(pts.length >= 2, `${tag}：连线 ${name} 至少 2 个点`);
+				assert(onEdge(pts[0]), `${tag}：连线 ${name} 起点接在框边（${pts[0].join(',')}）`);
+				assert(
+					onEdge(pts[pts.length - 1]),
+					`${tag}：连线 ${name} 终点接在框边（${pts[pts.length - 1].join(',')}）`
+				);
+				for (const pt of pts.slice(1, -1)) {
+					const hit = nodes.find(
+						(r) => pt[0] > r.x + 1 && pt[0] < r.x + r.w - 1 && pt[1] > r.y + 1 && pt[1] < r.y + r.h - 1
+					);
+					assert(!hit, `${tag}：连线 ${name} 的折点 ${pt.join(',')} 不落在 ${hit?.id} 里`);
+				}
+			}
+
+			// 5) picks 指向真实阶段，且每个阶段都有框能点亮
+			const phaseIds = new Set(prog.phases.map((p) => p.id));
+			assert(
+				prog.phases.map((p) => p.id).join() === CP_PHASES[kind].join(),
+				`${tag}：阶段表与 CP_PHASES 一致（${prog.phases.map((p) => p.id).join()}）`
+			);
+			for (const n of nodes)
+				for (const id of n.picks ?? []) assert(phaseIds.has(id), `${tag}：框 ${n.id} 的 picks「${id}」是真实阶段`);
+			const covered = new Set(nodes.flatMap((n) => n.picks ?? []));
+			const missing = prog.phases.filter((p) => !covered.has(p.id)).map((p) => p.id);
+			assert(missing.length === 0, `${tag}：每个阶段都有框能点亮（缺：${missing.join(', ')}）`);
+
+			// 6) 两种机制要画出"反差点"：PCP 的 K/V 是凑来的，DCP 的 KV 是按位置分条的
+			if (kind === 'pcp') {
+				assert(
+					nodes.some((n) => n.id === 'kv' && n.picks?.includes('pcp-gather')),
+					`${tag}：有"K/V all-gather"这个框`
+				);
+				assert(
+					!prog.phases.some((p) => p.id.includes('all-reduce')),
+					`${tag}：PCP 流程里没有 all-reduce 这一步`
+				);
+			} else {
+				assert(
+					nodes.some((n) => n.id === 'dcpkv' && n.picks?.includes('dcp-layout')),
+					`${tag}：有"KV 按位置分条"这个框`
+				);
+				assert(
+					prog.phases.some((p) => p.id === 'dcp-a2a') && prog.phases.some((p) => p.id === 'dcp-merge'),
+					`${tag}：DCP 有 a2a 与 LSE 合并两步`
+				);
+			}
+		}
+	}
+
+	// ── 数学：分片结果必须与全量逐位相同（这是"为什么结果一样"的底气）──
+	for (const cp of CP_CHOICES) {
+		for (const strategy of ['zigzag', 'interleave'] as const) {
+			const tag = `PCP·${strategy} CP=${cp}`;
+			const pcp = buildPrefillCp(CP_CFG, cp, strategy);
+			assert(pcp.err < 1e-9, `${tag}：分片写回与全量逐位相同（err=${pcp.err}）`);
+			assert(pcp.ranks.length === cp, `${tag}：${cp} 张卡（实际 ${pcp.ranks.length}）`);
+			assert(
+				pcp.ranks.flatMap((r) => r.pos).sort((a, b) => a - b).join() === allPos.join(),
+				`${tag}：每个 token 恰好被一张卡算（不重不漏）`
+			);
+			assert(
+				pcp.ranks.every((r) => r.pos.length === SEQ / cp),
+				`${tag}：每卡 ${SEQ / cp} 个 token`
+			);
+			// all-gather 之后每卡都能看到全部 key：分数矩阵的列数 = S
+			assert(
+				pcp.ranks.every((r) => r.scores.every((row) => row.length === SEQ)),
+				`${tag}：每卡的分数覆盖全部 ${SEQ} 个 key（all-gather 的效果）`
+			);
+			// 因果掩码：位置 i 只看得到 i+1 个 key
+			const firstRank = pcp.ranks[0];
+			assert(
+				firstRank.visible.every((v, i) => v === firstRank.pos[i] + 1),
+				`${tag}：因果掩码按全局位置生效`
+			);
+			// 两种切法的差别全在"谁算哪几行 / 负载平不平"
+			if (strategy === 'zigzag') {
+				const half = SEQ / 2;
+				assert(pcp.ranks.every((r) => r.blocks.length === 2), `${tag}：每卡拿两块（配对）`);
+				assert(
+					pcp.ranks.every((r) => Math.min(...r.pos) < half && Math.max(...r.pos) >= half),
+					`${tag}：每卡各拿一个早块和一个晚块`
+				);
+				assert(
+					new Set(pcp.work).size === 1,
+					`${tag}：配对后各卡工作量相等（${pcp.work.join(' / ')}）`
+				);
+			} else {
+				assert(
+					pcp.blocks.every((b) => b.rank === b.i % cp),
+					`${tag}：块的归属 = 下标 mod ${cp}`
+				);
+				assert(
+					pcp.ranks.every((r) => r.pos.every((p) => p % cp === r.rank)),
+					`${tag}：每卡只拿 i mod ${cp} = r 的 token`
+				);
+				assert(
+					new Set(pcp.ranks.map((r) => [...r.pos].sort((a, b) => a - b).join(','))).size === cp,
+					`${tag}：${cp} 张卡的 token 集合互不相同`
+				);
+				assert(
+					Math.max(...pcp.work) > Math.min(...pcp.work),
+					`${tag}：因果掩码下负载有偏斜（${pcp.work.join(' / ')}），这正是与 zigzag 的差别`
+				);
+			}
+		}
+
+		const dcp = buildDecodeCp(CP_CFG, cp);
+		assert(dcp.err < 1e-9, `DCP CP=${cp}：LSE 合并与全量一致（err=${dcp.err}）`);
+		assert(dcp.ranks.length === cp, `DCP CP=${cp}：${cp} 张卡（实际 ${dcp.ranks.length}）`);
+		for (const r of dcp.ranks)
+			assert(r.owned.every((p) => p % cp === r.rank), `DCP CP=${cp}：rank ${r.rank} 只拥有 p mod ${cp} = ${r.rank}`);
+		assert(
+			dcp.ranks.flatMap((r) => r.owned).sort((a, b) => a - b).join() === allPos.join(),
+			`DCP CP=${cp}：KV 位置恰好分完（不重不漏）`
+		);
+		assert(
+			dcp.ranks.every((r) => r.owned.length === SEQ / cp),
+			`DCP CP=${cp}：每卡 KV = ${SEQ / cp} 个位置（1/${cp}）`
+		);
+		// 每张卡的 lse 都有限（只看得到部分 key，softmax 不完整，但可以精确合并）
+		assert(
+			dcp.ranks.every((r) => Number.isFinite(r.lse)),
+			`DCP CP=${cp}：每卡的 LSE 有限，可用于合并`
+		);
+		assert(
+			Number.isFinite(dcp.mergeLse) && dcp.mergeLse >= Math.max(...dcp.ranks.map((r) => r.lse)) - 1e-9,
+			`DCP CP=${cp}：合并后的 LSE ≥ 任一卡（logsumexp 的性质）`
+		);
+	}
+}
 console.log('\n[Linear vs MHA 对比页]');
 {
 	const matNear = (a: number[][], b: number[][], eps = 1e-9) => {
@@ -5203,6 +5836,29 @@ for (const model of DIFFUSION_MODELS) {
 // 这里把"全开"的流程逐层拼一遍图，只验几何与接线（数学部分前面已经验过）。
 {
 	const posterTags = new Set<string>();
+	// 层 chip 上的"重复结构"标注：`× N 周期` 必须真能还原真实层数（+ tail 的余数），
+	for (const model of MODELS) {
+		const rep = model.layerRepeat;
+		if (!rep) continue;
+		const realLayers = model.real.num_layers;
+		const shown = model.cfg.num_layers;
+		if (rep.unit === '周期') {
+			const tailMatch = rep.tail?.match(/(\d+)/);
+			const tail = tailMatch ? Number(tailMatch[1]) : 0;
+			assert(
+				shown * rep.times + tail === realLayers,
+				`${model.id}：层 chip 标"× ${rep.times} 周期${rep.tail ?? ''}"= ${shown}×${rep.times}+${tail} = ${
+					shown * rep.times + tail
+				} 层，真实 ${realLayers} 层`
+			);
+		} else {
+			assert(
+				rep.times === realLayers,
+				`${model.id}：层 chip 标"真实 ${rep.times} 层"，真实 ${realLayers} 层`
+			);
+		}
+	}
+
 	for (const model of MODELS) {
 		for (let layer = 0; layer < model.cfg.num_layers; layer++) {
 			const flow = buildLlmFlow({
@@ -6012,6 +6668,78 @@ console.log('\n[投机解码：下钻动画与图上的数字对得上]');
 			assertNoDuplicateMatrices(d.steps, where);
 		}
 		assert(stepsAll >= 15, `${tag}侧下钻总步数 ${stepsAll} 步（够讲完整条链）`);
+	}
+}
+
+// ── 引擎对比板块：一张 poster（A/B/C 三张引擎卡 + 包含关系带）─────────────
+//
+// 这一页的图是"三张卡并排 + 一条底带"，每张卡里塞 3 个小框和一条示意时间线：
+// 手调坐标最容易出的错不是数学，而是小框压小框、卡片捅出面板、标题撑破框。
+// 下面的四条完整流程图是手摆 SVG（`src/lib/engines/figs/`），不在这套断言里。
+{
+	const tag = '引擎对比';
+	const spec = ENGINES_POSTER;
+	const nodes = allNodes(spec);
+
+	// 1) id 唯一：三张卡里的 `px-chain-i` / lane tick 都是循环生成的，最容易撞名
+	const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+	assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+	assert(nodes.length >= 20, `${tag}：图上有 ${nodes.length} 个框（三张卡 × 小框 + 示意车道）`);
+
+	// 2) 全部在画布内
+	assert(
+		nodes.every((n) => n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height),
+		`${tag}：所有框都在画布内`
+	);
+	assert(
+		spec.panels.every((p) => p.x >= 0 && p.y >= 0 && p.x + p.w <= spec.width && p.y + p.h <= spec.height),
+		`${tag}：所有面板都在画布内`
+	);
+
+	// 3) 卡片必须留在自己那格里：不压标题、不出左右、不出底边
+	for (const p of spec.panels) {
+		for (let i = 0; i < p.cards.length; i++)
+			for (let j = i + 1; j < p.cards.length; j++)
+				assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：面板 ${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+		assert(p.cards.every((c) => c.y >= p.y + 44), `${tag}：面板 ${p.id} 的卡片都在标题下方`);
+		assert(
+			p.cards.every((c) => c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16),
+			`${tag}：面板 ${p.id} 的卡片不出左右边界`
+		);
+		assert(p.cards.every((c) => c.y + c.h <= p.y + p.h - 20), `${tag}：面板 ${p.id} 的卡片不出底边`);
+	}
+	for (let i = 0; i < spec.panels.length; i++)
+		for (let j = i + 1; j < spec.panels.length; j++)
+			assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+
+	// 4) 三张卡等宽等距：横向对比靠的就是"结构完全一致"
+	const [a, b, c] = spec.panels;
+	assert(a.w === b.w && b.w === c.w && a.y === b.y && a.h === b.h, `${tag}：前三张引擎卡同宽同高同顶边`);
+	assert(b.x - a.x === c.x - b.x, `${tag}：三张引擎卡等间距（${b.x - a.x}px）`);
+
+	// 5) 标题放得下（中文按 1em 估宽；小框 fs=8.5，最容易溢出）
+	const tooWide = [
+		...spec.nodes.map((n) => ({ id: n.id, w: n.w, fs: n.fontSize ?? 15.5, t: n.title })),
+		...spec.panels.flatMap((p) => p.cards.map((k) => ({ id: k.id, w: k.w, fs: k.fontSize ?? 10.5, t: k.title })))
+	].filter((x) => textWidth(x.t, x.fs) > x.w - 16);
+	assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.map((x) => x.id).join(', ') + '）' : ''}`);
+
+	// 6) 连线端点接在框边
+	const byId = nodeIndex(spec);
+	const rects = [...spec.nodes, ...spec.panels, ...nodes];
+	const onEdge = (pt: [number, number]) =>
+		rects.some((r) => {
+			const [x, y] = pt;
+			const near = (p: number, q: number) => Math.abs(p - q) <= 2;
+			const inX = x >= r.x - 2 && x <= r.x + r.w + 2;
+			const inY = y >= r.y - 2 && y <= r.y + r.h + 2;
+			return ((near(x, r.x) || near(x, r.x + r.w)) && inY) || ((near(y, r.y) || near(y, r.y + r.h)) && inX);
+		});
+	for (const e of spec.edges) {
+		const pts = edgePoints(e, byId);
+		assert(pts.length >= 2, `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 至少有 2 个点`);
+		assert(onEdge(pts[0]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的起点接在框边`);
+		assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的终点接在框边`);
 	}
 }
 

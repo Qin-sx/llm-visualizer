@@ -823,8 +823,8 @@ const FAMILY: Record<string, Family> = {
 			{
 				label: '投影',
 				cards: [
-					{ t: 'q, k = x·W', s: `${s.H} 头`, p: ['gdn-qk'] },
-					{ t: 'v = x·W_v', p: ['gdn-v'] }
+					{ t: 'q, k, v = x·W', s: `${s.H} 头`, p: ['gdn-qkv'] },
+					{ t: '短卷积 kernel 4', s: '无 RoPE', p: ['gdn-conv'] }
 				]
 			},
 			{
@@ -888,6 +888,101 @@ const FAMILY: Record<string, Family> = {
 			['1-2', '2-0']
 		],
 		notes: ['Qwen3.8 的 GDN 层之后插一层标准注意力，把局部状态里丢掉的长程信息补回来。']
+	}),
+
+	kda: () => ({
+		lanes: [
+			{
+				label: '投影 + 短卷积',
+				cards: [
+					{ t: 'q, k, v = x·W', s: '无 RoPE · 头数同', p: ['kda-qkv'] },
+					{ t: '短卷积 kernel 4', s: '唯一的位置来源', p: ['kda-conv'] }
+				]
+			},
+			{
+				label: '门控：α 逐通道（有 −5 下限）/ β',
+				cards: [{ t: 'α = exp(max(g, −5))', s: '每行一个系数', p: ['kda-gates'] }]
+			},
+			{
+				label: 'delta 规则：预测 → 误差',
+				cards: [
+					{ t: 'S̃ = diag(α)·S', s: '逐行衰减', p: ['kda-pred'] },
+					{ t: '误差 v − S̃ᵀk', p: ['kda-err'] }
+				]
+			},
+			{
+				label: '更新状态 → 读出',
+				cards: [
+					{ t: 'S ← diag(α)S + βkéᵀ', s: '状态是矩阵，无 KV 缓存', tone: 'state', p: ['kda-update'] },
+					{ t: 'o = Sᵀq', p: ['kda-read'] }
+				]
+			}
+		],
+		links: [
+			['0-2', '2-0'],
+			['1-0', '2-0'],
+			['2-1', '3-0'],
+			['3-0', '3-1']
+		],
+		notes: [
+			'KDA 与 GDN 同属 delta rule 家族，但**遗忘门是逐通道的**（每个 key 通道一个系数），而且被 gate_lower_bound = −5 夹住：每步至少保留 e⁻⁵ ≈ 0.67%。',
+			'GLM-5.3-Flash 的 34 层线性层全部不做 RoPE——位置信息只由短卷积（kernel 4）和递推顺序携带，这是 1M 上下文下省位置编码开销的关键取舍。'
+		]
+	}),
+
+	'glm-dsa': () => ({
+		lanes: [
+			{
+				label: 'Q：低秩 → 升维（NoPE）',
+				cards: [
+					{ t: 'x·W_q', s: '低秩', p: ['dsa-q'] },
+					{ t: 'RMSNorm + ·W_q↑', p: ['dsa-q'] }
+				]
+			},
+			{
+				label: 'KV：共享潜向量',
+				cards: [
+					{ t: 'x·W_a', s: '所有头共享', p: ['dsa-kv'] },
+					{ t: 'RMSNorm → [k_nope | v]', p: ['dsa-kv'] }
+				]
+			},
+			{
+				label: '索引器：窄 Q',
+				cards: [{ t: 'q^I = x·W_iq', s: '只为打分', p: ['dsa-index-q'] }]
+			},
+			{
+				label: '打分 → top-k',
+				cards: [
+					{ t: 'q^I·k^Iᵀ + ReLU', s: '逐头加权求和', p: ['dsa-index-score'] },
+					{ t: 'top-k + 近邻永远保留', p: ['dsa-index-score'] }
+				]
+			},
+			{
+				label: '稀疏 softmax',
+				cards: [
+					{ t: 'Q·Kᵀ/√d', p: ['dsa-attn'] },
+					{ t: '掩码（因果 ∧ top-k）+ softmax + ×V', p: ['dsa-attn'] }
+				]
+			},
+			{
+				label: '输出 + 缓存',
+				cards: [
+					{ t: '拼接头 ·W_O', p: ['dsa-out'] },
+					{ t: 'KV 缓存（仅 c_KV）', tone: 'state', p: ['dsa-cache'] }
+				]
+			}
+		],
+		links: [
+			['2-0', '3-0'],
+			['3-1', '4-0'],
+			['0-1', '4-0'],
+			['1-1', '4-0'],
+			['4-1', '5-0']
+		],
+		notes: [
+			'DSA 不改注意力公式，只改"算哪些格子"：索引器先给历史 token 打分、每行只留 top-2048，主注意力的分数矩阵因此稀疏。',
+			'GLM 这一层是 NoPE MLA（qk_rope_head_dim = 0）——缓存里连 64 维的 k_pe 都省了，所以每 token 只存 kv_lora_rank 个数字。'
+		]
 	})
 };
 
@@ -1004,19 +1099,24 @@ function mhcBody(
 			{
 				label: '注意力子层',
 				cards: [
-					{ t: 'gates W_hc^attn', s: 'pre·post·comb', p: ['mhc-gates-attn'] },
-					{ t: 'pre 混合 + Norm', s: `${streams} → 1 条`, p: ['mhc-pre-attn'] },
-					{ t: '注意力', s: '主干上那个框', p: attnSteps, tone: 'attn' },
-					{ t: 'post 写回 + comb', s: '1 条 → ' + streams, p: ['mhc-post-attn'] }
+					{ t: '门控 W_hc^attn', s: '（前）pre·post·comb', p: ['mhc-gates-attn'] },
+					{ t: 'pre 混合 + Norm', s: `（前）${streams} → 1`, p: ['mhc-pre-attn'] },
+					{ t: '注意力', s: '点这里 ▶ 进动画', p: attnSteps, tone: 'attn' },
+					{ t: 'post 写回 + comb', s: `（后）1 → ${streams}`, p: ['mhc-post-attn'] }
 				]
 			},
 			{
 				label: 'FFN 子层',
 				cards: [
-					{ t: 'gates W_hc^ffn', s: 'pre·post·comb', p: ['mhc-gates-ffn'] },
-					{ t: 'pre 混合 + Norm', s: `${streams} → 1 条`, p: ['mhc-pre-ffn'] },
-					{ t: ffnsMoE ? 'FFN / MoE' : 'FFN', s: '主干上那个框', p: ffnSteps, tone: 'ffn' },
-					{ t: 'post 写回 + comb', s: '1 条 → ' + streams, p: ['mhc-post-ffn'] }
+					{ t: '门控 W_hc^ffn', s: '（前）pre·post·comb', p: ['mhc-gates-ffn'] },
+					{ t: 'pre 混合 + Norm', s: `（前）${streams} → 1`, p: ['mhc-pre-ffn'] },
+					{
+						t: ffnsMoE ? 'FFN / MoE' : 'FFN',
+						s: '点这里 ▶ 进动画',
+						p: ffnSteps,
+						tone: 'ffn'
+					},
+					{ t: 'post 写回 + comb', s: `（后）1 → ${streams}`, p: ['mhc-post-ffn'] }
 				]
 			},
 			{
@@ -1033,6 +1133,7 @@ function mhcBody(
 		notes: [
 			`残差不是 1 条流而是 ${hc} 条：${hc} 份隐藏状态一起往前走，主干上那条线其实是 ${hc} 条叠在一起。`,
 			'每个子层外面固定三步：算门控（pre / post / comb 一次出）→ 读（Σ pre_k·r_k 混成 1 条再过 RMSNorm）→ 子层 → 写（post_k·y 分发回每条流，再按 comb 跨流重分配）。主干上的两个 ⊕ 就是「写」。',
+			'带「（前）/（后）」的是**残差自己**的三步；中间的「注意力」/「FFN / MoE」才是子层本体，点它跳动画。',
 			...(singlePass
 				? [
 						'Single-Pass（V4.1）把 FFN 子层的门控提前到上一次写回之前算，数值与这里的顺序执行完全相同——图上仍按顺序画，好读。'
@@ -1099,7 +1200,7 @@ export function buildLlmPoster(input: LlmPosterInput): PosterSpec {
 	 * 播放时它们该一直亮着，告诉读者"现在走到哪一段了"；具体算子由面板里的卡片亮。
 	 * 步骤 id 的族前缀是稳定的（`attn-q` / `mla-…` / `c2f-…` / `moe-…`），按前缀归段最省事。
 	 */
-	const ATTN_STEPS = /^(attn|mla|swa|csa|hca|c2f|c2u|c2i|gdn|gattn)-/;
+	const ATTN_STEPS = /^(attn|mla|swa|csa|hca|c2f|c2u|c2i|gdn|gattn|kda|dsa)-/;
 	const FFN_STEPS = /^(ffn|moe)-/;
 	const attnSteps = input.steps.filter((id) => ATTN_STEPS.test(id));
 	const ffnSteps = input.steps.filter((id) => FFN_STEPS.test(id));
@@ -1109,6 +1210,13 @@ export function buildLlmPoster(input: LlmPosterInput): PosterSpec {
 	 * 对应阶段关掉时退回全流程最后一步，至少点得动、不装死。
 	 */
 	const lastStep = input.steps.at(-1);
+	/*
+	 * mHC 模型（V4 / V4.1 / GLM）的归一化**画在** `mhc-pre-*` 那页里（pre 混合 → RMSNorm → X），
+	 * 所以点 RMSNorm 要落到那一页，而不是它的下一页（`attnSteps[0]`）。
+	 * 普通残差模型（R1 / Qwen）没有这一步——归一化并进下一步的投影里算了，只能落到下一步。
+	 */
+	const preNormAttn = has.has('mhc-pre-attn') ? 'mhc-pre-attn' : null;
+	const preNormFfn = has.has('mhc-pre-ffn') ? 'mhc-pre-ffn' : null;
 
 	const onAttn = input.on.has('attention');
 	const onFfn = input.on.has('ffn-moe');
@@ -1289,7 +1397,7 @@ export function buildLlmPoster(input: LlmPosterInput): PosterSpec {
 		sub: '最后归一化',
 		tone: 'white',
 		h: 40,
-		picks: pk(onHead ? 'lm-head-project' : lastStep)
+		picks: pk(onHead ? 'final-norm' : lastStep)
 	});
 	if (onFfn) {
 		// 残差阶段关掉时，⊕ 和旁路线一起收起来（这块就不画了）
@@ -1316,10 +1424,10 @@ export function buildLlmPoster(input: LlmPosterInput): PosterSpec {
 	trunk.push({
 		id: 'norm2',
 		title: 'RMSNorm',
-		sub: 'FFN 前归一化',
+		sub: preNormFfn ? 'FFN 前归一化' : 'FFN 前归一化 · 与投影同页',
 		tone: 'white',
 		h: 40,
-		picks: pk(onFfn ? ffnSteps[0] : lastStep)
+		picks: pk(onFfn ? (preNormFfn ?? ffnSteps[0]) : lastStep)
 	});
 	if (onAttn) {
 		if (onRes) {
@@ -1345,10 +1453,10 @@ export function buildLlmPoster(input: LlmPosterInput): PosterSpec {
 	trunk.push({
 		id: 'norm1',
 		title: 'RMSNorm',
-		sub: '注意力前归一化',
+		sub: preNormAttn ? '注意力前归一化' : '注意力前归一化 · 与投影同页',
 		tone: 'white',
 		h: 40,
-		picks: pk(onAttn ? attnSteps[0] : lastStep)
+		picks: pk(onAttn ? (preNormAttn ?? attnSteps[0]) : lastStep)
 	});
 	if (onEngram) {
 		// 层输入先过 Engram（真实顺序：层输入 → 记忆注入 → pre-mix → 注意力）

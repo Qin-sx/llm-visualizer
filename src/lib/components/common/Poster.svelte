@@ -27,7 +27,8 @@
 		onheight,
 		caption,
 		pinned = null,
-		onexit = null
+		onexit = null,
+		badge = true
 	}: {
 		spec: PosterSpec;
 		/** 取景框档位（`s` | `m` | `l`）。页面用它反推动画区还剩多少高度 */
@@ -55,6 +56,12 @@
 		pinned?: boolean | null;
 		/** 给了就在说明行右侧多一个"退出取景框"，收起时回到整张图 */
 		onexit?: (() => void) | null;
+		/**
+		 * 可点的框是否在右上角挂 ▶。
+		 * 默认挂（扩散页/模型页那种"点开还有一层"的图需要指示）；并行页只有一个动画流程，
+		 * ▶ 会被误读成"播放按钮"，所以那边关掉，改成悬停描边。
+		 */
+		badge?: boolean;
 	} = $props();
 
 	/** 吸顶 + 封顶的总开关 */
@@ -138,9 +145,13 @@
 		return () => ro.disconnect();
 	});
 
-	/** 一个框可点 = 能换一段（drill）或能跳到某一步（picks） */
+	/**
+	 * 一个框可点 = 页面给了 `onpick`，且这个框能换一段（drill）或能跳到某一步（picks）。
+	 * 页面不给 `onpick` 时（比如并行页：整页只有一个动画流程，图只负责"跟着亮"），
+	 * 框就画成普通盒子——不出现 ▶，也不会让人以为点得动。
+	 */
 	function clickable(n: PosterNode): boolean {
-		return !!n.drill || !!n.picks?.length;
+		return !!onpick && (!!n.drill || !!n.picks?.length);
 	}
 
 	// 展开某一段时，把这一段对应的面板滚进取景框（面板不在图上就滚到顶部）。
@@ -233,7 +244,9 @@
 					class="group"
 					style={`left:${g.x}px;top:${g.y}px;width:${g.w}px;height:${g.h}px`}
 				>
-					<span>{g.label}</span>
+					{#if g.label}<span>{g.label}</span>{/if}
+					{#if g.heading}<div class="g-head">{g.heading}</div>{/if}
+					{#if g.caption}<div class="g-cap">{g.caption}</div>{/if}
 				</div>
 			{/each}
 
@@ -292,13 +305,18 @@
 					>
 						<span class="n-title">{n.title}</span>
 						{#if n.sub}<span class="n-sub">{n.sub}</span>{/if}
-						{#if n.drill || n.soon || n.picks?.length}
+						{#if badge && (n.drill || n.soon || n.picks?.length)}
 							<span class="badge" class:soon={n.soon && !n.drill}>▶</span>
 						{/if}
 					</button>
 				{:else}
 					<!-- 没有对应步骤的框只是图示：不画成按钮，也就不会出现"点不动的灰框" -->
-					<div class="node static" style={boxStyle}>
+					<div
+						class="node static"
+						class:deco={!n.picks?.length && !n.drill}
+						class:lit={litSet.has(n.id)}
+						style={boxStyle}
+					>
 						<span class="n-title">{n.title}</span>
 						{#if n.sub}<span class="n-sub">{n.sub}</span>{/if}
 					</div>
@@ -323,7 +341,12 @@
 							{#if c.sub}<span class="c-sub">{c.sub}</span>{/if}
 						</button>
 					{:else}
-						<div class="node card static" style={boxStyle}>
+						<div
+							class="node card static"
+							class:deco={!c.picks?.length && !c.drill}
+							class:lit={litSet.has(c.id)}
+							style={boxStyle}
+						>
 							<span class="c-title">{c.title}</span>
 							{#if c.sub}<span class="c-sub">{c.sub}</span>{/if}
 						</div>
@@ -511,6 +534,27 @@
 		font-weight: 700;
 		color: #334155;
 	}
+	/* 框内居中的公式 / 注：论文插图那种写法（Y = GeLU(XA) / A = [A₁, A₂]） */
+	.g-head {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: 7px;
+		text-align: center;
+		font-size: 15px;
+		font-style: italic;
+		color: #1e293b;
+	}
+	.g-cap {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 6px;
+		text-align: center;
+		font-size: 13.5px;
+		font-style: italic;
+		color: #334155;
+	}
 
 	.lines {
 		position: absolute;
@@ -540,13 +584,17 @@
 	.node.clickable {
 		cursor: pointer;
 	}
-	/* 纯图示的框（本层不做这件事 / 没有单独一步）：虚线边、淡一点，一眼看出不是按钮 */
-	.node.static {
+	/*
+	 * 纯图示的框（本层不做这件事 / 没有单独一步）：虚线边、淡一点，一眼看出不是按钮。
+	 * 只有真的"没有对应步骤"才算图示；有 picks 但页面没给 onpick 的框是正常盒子。
+	 */
+	.node.deco {
 		border-style: dashed;
 		opacity: 0.78;
 	}
 	.node.clickable:hover {
 		filter: brightness(0.97);
+		box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.18);
 	}
 	.node.on {
 		outline: 2.5px solid #4f46e5;

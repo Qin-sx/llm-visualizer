@@ -351,9 +351,16 @@ export function runIndexer(
 // ══════════════════════════════════════════════════════════
 // 步骤（CSA 与 HCA 共用；indexer 的压缩器复用同一套，只是 `what` 不同）
 // ══════════════════════════════════════════════════════════
-/** 一条压缩条目在真实模型里覆盖多少个 token（c4 是 8，c128 是 128） */
-function realWindow(plan: CompressorPlan): number {
-	return plan.ratio === 4 ? 8 : 128;
+/**
+ * 一条压缩条目在真实模型里覆盖多少个 token。
+ *
+ * V4-Flash 的真实压缩比是 `[0, 0, 4, 128]`，demo 把它缩成 2 / 4——所以 demo 的
+ * 2 对应真实 4、4 对应真实 128，**不能按
+ * demo 的数值直接判**。V4.1 的 CSA2 压缩比本来就是 1 / 2，不需要放大。
+ */
+function realWindow(plan: CompressorPlan, variant: V4Variant): number {
+	if (variant === 'csa' || variant === 'hca' || variant === 'swa') return plan.ratio === 2 ? 4 : 128;
+	return plan.ratio;
 }
 
 /**
@@ -382,7 +389,7 @@ export function compressorSteps(
 	const D = cfg.d_model;
 	const nE = trace.groups.length;
 	const g = trace.groups[nE - 1]; // 拿最后一条当例子：它的窗口是满的
-	const rw = realWindow(plan);
+	const rw = realWindow(plan, variant);
 	const flow = (active: string[]) => v4Diagram(variant, active);
 
 	const gateShape = [S, 2 * coff * hd];
@@ -513,7 +520,7 @@ export function compressorSteps(
 		{
 			id: `${prefix}-compress-gate`,
 			kind: 'PROJECT',
-			diagram: flow(['x', 'gate', 'w']),
+			diagram: flow(['x', 'gate']),
 			label: `压缩的第一步：W_gate 把每个 token 投影出 ${gateCols} 个数（真实 ${gateRealCols} 个）：${layout}——${realLayout}。**框出的打分那几列**（${overlap ? 's_overlap 和 s 两段' : '打分'}）就是"这个 token 该占多大权重"的原料——权重从打分来，这一步先把它算出来；**打分加 ape、再 softmax 成 w** 在下一页全量做（重叠窗口下每个 token 有主体 / 尾巴两份打分）`,
 			formula: overlap
 				? '[\\,v^{\\text{ov}}\\;|\\;v\\;|\\;s^{\\text{ov}}\\;|\\;s\\,]=W_{gate}x,\\qquad w_{j,c}=\\mathrm{softmax}_j\\left(s_{j,c}+a_{j,c}\\right)'
@@ -750,7 +757,9 @@ export function compressorSteps(
 		{
 			id: `${prefix}-compress-pool`,
 			kind: 'SOFTMAX' as const,
-			diagram: flow(['gate', 'w', 'entries', 'ckv']),
+			// 不重叠（HCA）时这一页**同时**算 w（打分+ape → softmax），所以 w 也要亮；
+			// 重叠（CSA）时 w 在上一页 sape 已经算好，这里只是画条目
+			diagram: flow(overlap ? ['entries', 'ckv'] : ['gate', 'w', 'entries', 'ckv']),
 			label: overlap
 				? `组内加权平均（**权重 w 上一页已经算好**）：把 ${nE} 条窗口**一起画**（一条 4 行，窗口互相重叠：token 会同时出现在两条窗口里、权重不同）。**分两步**：先算 **w ⊙ v**——每条窗口的值逐元素乘上各自那一列的权重（框出的 4 行 = 正在算的那条窗口）；再**按列求和**得 v̄——每条窗口的 ${window} 个槽位加起来变成那 1 条压缩条目（先出完第 1 条、再第 2 条…）`
 				: `组内加权平均：**权重 w 上一页已经算好了**（打分 + ape → softmax）。这一步把上一页那两块**整块拷过来**——${S} 个 token 的**值 v** 和**权重 w** 各一块。**分两步**：先算 **w ⊙ v**——每个 token 的值乘上它那一列的权重（${S} 个 token 分成 ${nE} 组、一组一组乘，框出的就是**正在算的那一组**）；再**按列求和**得 v̄——每组那 ${ratio} 个 token 加起来变成 1 条（先出第 1 条、再第 2 条）。**同一行右边紧接着做归一化 + RoPE**：v̄ 先过 RMSNorm 再按它所在组的最后一个 token 做 RoPE，就成了可用的${what}（先后计算，不并发）`,
@@ -977,7 +986,7 @@ export function indexerSteps(
 		{
 			id: `${prefix}-indexer-q`,
 			kind: 'PROJECT',
-			diagram: flow(['cqn', 'itop']),
+			diagram: flow(['cqn']),
 			label: `这一页先把 indexer 的**查询 q^I** 准备好——从共用的 c_Q~ 升维（头更窄，每头 ${hd} 维，真实 ${R.index_head_dim} vs 注意力的 ${R.head_dim}，够分辨谁重要就行），按头过 RoPE。**k^I（压缩 KV）上一页已经压好**，下一页用它把打分流程完整走一遍：q^I·k^I → ReLU → 按头加权求和 → 打分 I → top-k`,
 			formula: 'I_{i,e}=\\sum_h w_{i,h}\\,\\mathrm{ReLU}\\!\\left(q^{I}_{i,h}\\cdot k^{I}_{e}\\right)',
 			tensors: [
@@ -1014,7 +1023,7 @@ export function indexerSteps(
 		{
 			id: `${prefix}-indexer-score`,
 			kind: 'MATMUL',
-			diagram: flow(['cqn', 'itop']),
+			diagram: flow(['cqn', 'ckv']),
 			label: `打分第一步，先看**单个头**怎么算分：head 0 的 q^I_0 对每条压缩条目算点积 q^I_0 · k^Iᵀ（左边这块矩阵乘，和注意力 S = Q·Kᵀ 同套路）→ **头0分数**；紧挨着过 **ReLU**（右边：负数截成 0，负的相似度不算数）→ **头0 ReLU 分数**。head 1 同样算一份；**两头的 ReLU 分数怎么按 w_h 加权合成打分矩阵 I、再挑 top-k，在下面两页**`,
 			formula: 'r_{i,e}=\\mathrm{ReLU}\\!\\left(q^{I}_{0,i}\\cdot k^{I}_{e}\\right)\\ \\text{（单头演示）}',
 			tensors: [
@@ -1085,7 +1094,7 @@ export function indexerSteps(
 		{
 			id: `${prefix}-indexer-w`,
 			kind: 'MATMUL',
-			diagram: flow(['itop']),
+			diagram: flow(['x', 'cqn']),
 			label: `打分第二步：**头权重 w_h 从哪来**——每个 query 的隐藏状态 x 过一个小的投影 W^w（d_model → ${nH} 头，每头一个标量），得到**原始投影 w_raw**（左边矩阵乘）；紧挨着**乘 1/√(hd·nH) 缩放**（右边，和注意力 softmax_scale 同一个道理）→ **w_h**。然后**每头的 ReLU 分数乘上它自己的权重**：head 0 乘 w_0、head 1 乘 w_1（下面两块**同时算**——一个 token 的两头互不相干），得到 头0·w0 和 头1·w1`,
 			formula:
 				'w_{i,h}=\\mathrm{scale}\\,\\left(x_i W^{w}\\right)_h,\\qquad \\hat r^{(h)}_{i,e}=w_{i,h}\\,\\mathrm{ReLU}\\!(q^{I}_{i,h}\\cdot k^{I}_{e})',

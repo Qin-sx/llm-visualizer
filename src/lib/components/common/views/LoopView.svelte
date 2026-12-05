@@ -558,6 +558,10 @@
 		display: flex;
 		align-items: baseline;
 		gap: 0.35rem;
+		/* 真实尺寸那串比格子宽得多（如 [2048 × 6144] · 行缩小 1024× · 列缩小 1536×）：
+		   允许整体换到下一行 */
+		flex-wrap: wrap;
+		row-gap: 0.1rem;
 	}
 	.sz {
 		font-size: 0.66rem;
@@ -568,6 +572,7 @@
 		font-size: 0.58rem;
 		color: #94a3b8;
 		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+		white-space: nowrap;
 	}
 	.src {
 		font-size: 0.6rem;

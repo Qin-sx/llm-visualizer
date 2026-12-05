@@ -268,7 +268,8 @@ function synthRef(t: TensorView): MatRef | null {
 	if (!t.overview) return null;
 	const data =
 		t.kind === 'matrix'
-			? t.data
+			? // 总览只画名字 + 尺寸（MiniBox），`null` 格的矩阵照样能当数据用
+				(t.data as Mat)
 			: t.kind === 'row' || t.kind === 'bars'
 				? [t.data]
 				: undefined;

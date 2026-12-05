@@ -19,7 +19,12 @@ export const TONES: Record<Tone, ToneStyle> = {
 	attn: { fill: '#fde9cf', stroke: '#e09a3e', fg: '#1e293b' },
 	ffn: { fill: '#d9f0d0', stroke: '#79b565', fg: '#1e293b' },
 	state: { fill: '#fad7d7', stroke: '#cf6a6a', fg: '#1e293b' },
-	white: { fill: '#ffffff', stroke: '#94a3b8', fg: '#1e293b' }
+	white: { fill: '#ffffff', stroke: '#94a3b8', fg: '#1e293b' },
+	in: { fill: '#fdf4c8', stroke: '#d8b64a', fg: '#1e293b' },
+	tensor: { fill: '#b9edf3', stroke: '#4aa9b8', fg: '#1e293b' },
+	out: { fill: '#b6f2a4', stroke: '#4faa3c', fg: '#1e293b' },
+	op: { fill: '#fbd2d7', stroke: '#d28c97', fg: '#1e293b' },
+	bar: { fill: '#8cc63f', stroke: '#5e9426', fg: '#1e293b' }
 };
 
 /** 连线颜色：数据流 / 循环回边 / 面板引出线 */

@@ -45,7 +45,7 @@ export const denseFfn: SemanticsSpec<DenseFfnTrace> = {
 		const { seq_len: S, d_model: D, dense_intermediate: I } = ctx.cfg;
 		const { Wup, Wdown } = ctx.w as FfnWeights;
 		const R = REAL_R1;
-		const preview = 6; // 数值行只展示前 6 维
+
 
 		return [
 			{
@@ -88,18 +88,26 @@ export const denseFfn: SemanticsSpec<DenseFfnTrace> = {
 				formula: 'H = \\mathrm{SiLU}(U) = \\frac{U}{1+e^{-U}}',
 				tensors: [
 					{
-						name: 'act-in',
-						label: `激活前 U 的第 0 行（前 ${preview} 维）`,
-						kind: 'row',
-						shape: [I],
-						data: trace.up[0].slice(0, preview)
-					},
-					{
-						name: 'act-out',
-						label: `激活后 H 的第 0 行（前 ${preview} 维）`,
-						kind: 'row',
-						shape: [I],
-						data: trace.hidden[0].slice(0, preview)
+						name: 'act-transform',
+						kind: 'transform',
+						shape: [S, I],
+						op: 'SiLU',
+						input: {
+							name: 'U',
+							shape: [S, I],
+							data: trace.up,
+							realShape: [S, R.dense_intermediate],
+							label: '← 上一步升维的结果'
+						},
+						output: {
+							name: 'H',
+							shape: [S, I],
+							data: trace.hidden,
+							realShape: [S, R.dense_intermediate],
+							label: '↓ 逐元素激活后，交给降维'
+						},
+						detailNote:
+							'逐个元素各算各的：负数被压到接近 0（越负越平）、0 附近轻微下压、正数基本原样。所以激活只改"每个格子的高度"，不改行列之间的任何混合——上面的动画一格一格变就是这件事'
 					}
 				]
 			},

@@ -108,15 +108,32 @@ const NEG_INF = Number.NEGATIVE_INFINITY;
  * 于是切换实现时，图是"同一张图变了颜色"，差在哪一眼可见。
  */
 const GONE = new Set(['kv', 'knope', 'v']);
-const PATCH: Record<string, { label?: string; sub?: string; tone: 'gone' | 'absorbed' }> = {
+const PATCH: Record<
+	string,
+	{ label?: string; sub?: string; split?: DataflowNode['split']; tone: 'gone' | 'absorbed' }
+> = {
 	// 不再需要的三个矩阵
 	kv: { tone: 'gone', sub: '上投影矩阵 · 不再需要' },
 	knope: { tone: 'gone', sub: '每头前 3 列 · 不再需要' },
 	v: { tone: 'gone', sub: '每头后 3 列 · 不再需要' },
-	// 被改动的环节
-	q: { tone: 'absorbed', label: 'q̄', sub: '[6 × 4] 吸收后直接落在潜空间' },
-	kh: { tone: 'absorbed', sub: 'nope 段直接用 c_KV~，再接 rope 段' },
-	vh: { tone: 'absorbed', sub: '就是 c_KV~ 本身' }
+	// 被改动的环节：q̄ 的 nope 段宽度从 3 变成本层的潜空间维 2，K_h / V_h 的 nope 段也换成 c_KV~
+	q: { tone: 'absorbed', label: 'q̄', sub: '[6 × 4] 每头 2 维，直接落在潜空间' },
+	qh: {
+		tone: 'absorbed',
+		split: [
+			{ label: 'c^KV 2', ratio: 2, tone: 'latent' },
+			{ label: 'rope 2', ratio: 2, tone: 'rope' }
+		]
+	},
+	kh: {
+		tone: 'absorbed',
+		sub: 'nope 段直接用 c_KV~，再接 rope 段',
+		split: [
+			{ label: 'c^KV 2', ratio: 2, tone: 'latent' },
+			{ label: 'rope 2', ratio: 2, tone: 'rope' }
+		]
+	},
+	vh: { tone: 'absorbed', sub: '就是 c_KV~ 本身，每头 2 维' }
 };
 
 const ABS_NODES: DataflowNode[] = [
@@ -132,9 +149,15 @@ const ABS_NODES: DataflowNode[] = [
 
 const ABS_EDGES: DataflowEdge[] = [
 	// 朴素版的边照抄；碰到"不再需要"的节点的那些边一并淡显
-	...DIAGRAM_EDGES.map((e) =>
-		GONE.has(e.from) || GONE.has(e.to) ? { ...e, tone: 'gone' as const, faded: true } : e
-	),
+	...DIAGRAM_EDGES.filter((e) => !(e.from === 'q' && e.to === 'qpe')).map((e) => {
+		if (GONE.has(e.from) || GONE.has(e.to)) return { ...e, tone: 'gone' as const, faded: true };
+		// 吸收后 q̄ 的 nope 段已经是潜空间维，不再"切前 3 列"：整块进 Q_h，rope 段由 c_Q~ 单独投出
+		if (e.from === 'q' && e.to === 'qh') return { ...e, label: '整块（c^KV 2 + rope 2）' };
+		if (e.from === 'cqn' && e.to === 'q') return { ...e, label: 'W̄^UQ' };
+		return e;
+	}),
+	// q_pe 也换了来源：不再从 q 的后 2 列切，而是 c_Q~ · W^QR 直接投出来
+	{ from: 'cqn', to: 'qpe', label: 'W^QR', tone: 'rope' },
 	// 新增：折出来的权重喂给各自的消费者
 	{ from: 'wbaruq', to: 'q', routeOffset: 20 },
 	{ from: 'wbaro', to: 'attn', routeOffset: 34 }
@@ -146,7 +169,7 @@ function flow(active: string[], hint?: string): DataflowSpec {
 }
 
 const ABS_HINT =
-	'这张图和朴素版是**同一张**，只是换了颜色：青色 = 吸收合并改动的环节（点开小字看改了什么），灰色虚线 + 淡显 = 朴素版要走、现在不再需要的矩阵与路径。对照着看最直观：`[k_nope | v]` / `k_nope` / `v` 整条灰掉了。';
+	'这张图和朴素版是**同一张**，只是换了颜色：青色 = 吸收合并改动的环节（青色节点下的小字说明了改了什么），灰色虚线 + 淡显 = 朴素版要走、现在不再需要的矩阵与路径。对照着看最直观：`[k_nope | v]` / `k_nope` / `v` 整条灰掉了。';
 
 /** 取第 h 个头的列块：[rows × n_h·perHead] → [rows × perHead] */
 function headCols(m: Mat, h: number, perHead: number): Mat {
@@ -387,7 +410,7 @@ export const mlaAbsorb: ImplementationSpec<MlaAbsorbTrace> = {
 			// ── 3. 吸收后的 Q ──────────────────────────────
 			{
 				id: 'abs-q-absorb',
-				diagram: flow(['cq', 'cqn', 'q']),
+				diagram: flow(['cq', 'cqn', 'wbaruq', 'q']),
 				kind: 'PROJECT',
 				label: `用合并后的 W̄^UQ 投影：算出来的 q̄ 已经「直接落在 ${dc} 维的潜空间」（真实 ${R.kv_lora_rank} 维），所以它和缓存里的 c_KV 天生同维、可以直接做内积。归一化与投影按先后顺序算`,
 				formula: '\\tilde c^Q=\\mathrm{RMSNorm}(c^Q),\\qquad \\bar q=W\\!\\bar{\\,}^{UQ}\\tilde c^Q',
@@ -460,9 +483,9 @@ export const mlaAbsorb: ImplementationSpec<MlaAbsorbTrace> = {
 				id: 'abs-replicate',
 				diagram: flow(['ckvn', 'kh', 'vh', 'cache']),
 				kind: 'STORE',
-				label: `「吸收合并最关键的收益」：缓存里的 c_KV 归一化后「复制 ${H} 份，既是 K 又是 V」——每个头拿到的内容完全相同，所以只存一份就够了。朴素版这一步要过一个 ${realKv}×${R.kv_lora_rank} 的大矩阵，现在完全不需要`,
+				label: `「吸收合并最关键的收益」：缓存里的 c_KV 归一化后「复制 ${H} 份，既是 V、也是 K 的 nope 段」——每个头拿到的内容完全相同，所以只存一份就够了（K 再拼上 rope 段 k_pe′）。朴素版这一步要过一个 ${realKv}×${R.kv_lora_rank} 的大矩阵，现在完全不需要`,
 				formula:
-					'K_h = V_h = \\mathrm{Replicate}_{n_h}\\!\\left(\\tilde c^{KV}\\right),\\qquad \\forall h',
+					'K_h=\\left[\\tilde c^{KV};\\,k^{pe\\prime}\\right],\\qquad V_h=\\tilde c^{KV},\\qquad \\forall h',
 				tensors: [
 					{
 						name: 'abs-kv-norm',
@@ -688,7 +711,7 @@ export const mlaAbsorb: ImplementationSpec<MlaAbsorbTrace> = {
 				diagram: flow(['attn', 'wbaro']),
 				kind: 'CONCAT',
 				label: `${H} 个头各 ${dc} 维拼成 ${H * dc} 维，再乘「合并后的」 W̄^O 回到 ${D} 维。W̄^O 里已经含了 W^UV，所以这一步同时完成了"还原 v + 输出投影"两件事`,
-				formula: 'u=\\bar W^{O}\\,\\mathrm{Concat}(o_1,\\dots,o_H),\\qquad \\bar W^{O}=W^{UV\\top}W^{O}',
+				formula: 'u=\\bar W^{O}\\,\\mathrm{Concat}(o_1,\\dots,o_H),\\qquad \\bar W^{O}=W^{UV}W^{O}',
 				tensors: [
 					{
 						name: 'abs-concat',

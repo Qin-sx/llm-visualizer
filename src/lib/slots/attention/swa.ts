@@ -29,7 +29,7 @@ export const swa: SemanticsSpec<HybridTrace> = {
 	name: '滑动窗口注意力 (SWA)',
 	desc: '只看最近 W 个 token 的精确 KV，缓存因此有上限（不随序列变长）。代价是更早的历史完全看不到——V4 用 CSA / HCA 的压缩分支把那一段捡回来。',
 	formula:
-		'M_{ij}=1\\iff j\\le i\\ \\wedge\\ i-j<W,\\qquad O=\\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d_h}}+M\\right)V',
+		'M_{ij}=\\begin{cases}0 & j\\le i\\ \\wedge\\ i-j<W\\\\ -\\infty & \\text{否则}\\end{cases},\\qquad O=\\mathrm{softmax}\\!\\left(\\frac{QK^{\\top}}{\\sqrt{d_h}}+M\\right)V',
 	defaultDepth: 'L2',
 	maxDepth: 'L2',
 

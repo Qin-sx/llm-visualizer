@@ -80,6 +80,7 @@ function headDataOf(trace: ModelTrace, lmHead: number[][]): HeadData {
 	const last = trace.hidden[trace.hidden.length - 1];
 	const logits = trace.logits[trace.logits.length - 1];
 	return {
+		hidden: trace.hidden,
 		last,
 		table: lmHead,
 		logits,
@@ -256,7 +257,8 @@ function mhcSteps(
 	 * 求和与归一化**同一行**（`row: 1`）：StepPanel 默认按"每列最后一块矩阵的顶边"对齐，
 	 * sum 列的最后一块是 h_raw、变换列的最后一块是 X → 两者顶边自然对齐（**不要**用 `vcenter`，
 	 * 那是对"内容跨度中心"，会把 X 挪到 r_1/r_2 之间去）。
-	 * 每条流右侧挂它的 pre 门控列（`termSide`），矩阵缩到 24px 给并排让位。
+	 * 每条流右侧挂它的 pre 门控列（`termSide`），矩阵按 compact 上限 22px 给并排让位
+	 *（**不低于 `MIN_TEXT_CELL = 20`**，否则格子里写不下数字）。
 	 */
 	const preViews = (
 		prefix: string,
@@ -271,7 +273,7 @@ function mhcSteps(
 			kind: 'sum',
 			shape: [S, D],
 			row: 1,
-			cellSize: 18,
+			cellSize: 22,
 			terms: streams.map((s, k) =>
 				streamRef(
 					s,
@@ -302,7 +304,7 @@ function mhcSteps(
 			kind: 'transform',
 			shape: [S, D],
 			row: 1,
-			cellSize: 18,
+			cellSize: 22,
 			hideInput: true,
 			op: 'RMSNorm',
 			input: { name: 'h_raw', shape: [S, D], data: mix.combined, realShape: real },
@@ -452,8 +454,10 @@ function mhcSteps(
 					kind: 'matmul',
 					shape: [S, mixN],
 					row: 1,
-					// 与右侧 mixes 的变换同 cellSize（18）——同一行的矩阵大小一致、顶边才对得齐
-					cellSize: 18,
+					// 与右侧 mixes 的变换同一格尺寸——同一行的矩阵大小一致、顶边才对得齐。
+					// 这一页横向有 16+8+8 = 32 列，22px 时 5 个字符的数值（"-0.44"）会互相顶到；
+					// 24px 是"放得下 + 数字不粘连"的折中（下限仍是 MIN_TEXT_CELL = 20）
+					cellSize: 24,
 					a: {
 						name: 'concat',
 						shape: [S, hc * D],
@@ -481,7 +485,7 @@ function mhcSteps(
 					kind: 'transform',
 					shape: [S, mixN],
 					row: 1,
-					cellSize: 18,
+					cellSize: 24,
 					hideInput: true,
 					op: '× rsqrt（整块 RMS 缩放）',
 					input: {
@@ -506,7 +510,7 @@ function mhcSteps(
 					shape: [S, hc],
 					row: 2,
 					parallel: true,
-					cellSize: 18,
+					cellSize: 22,
 					hideInput: true,
 					op: `σ + eps（前 ${hc} 列）`,
 					input: {
@@ -529,7 +533,7 @@ function mhcSteps(
 					shape: [S, hc],
 					row: 2,
 					parallel: true,
-					cellSize: 18,
+					cellSize: 22,
 					hideInput: true,
 					op: `2·σ（中 ${hc} 列）`,
 					input: {
@@ -552,7 +556,7 @@ function mhcSteps(
 					shape: [S, hc * hc],
 					row: 2,
 					parallel: true,
-					cellSize: 18,
+					cellSize: 22,
 					hideInput: true,
 					op: `Sinkhorn（后 ${hc * hc} 列 → ${hc}×${hc}）`,
 					input: {
@@ -678,7 +682,7 @@ export function buildLlmFlow(opts: LlmFlowOptions): LlmFlowResult {
 		weights,
 		model,
 		resolveAttn,
-		// `'auto'` = 按模型结构（R1 前 2 层 dense、其余 MoE；V4 全 MoE）
+		// `'auto'` = 按模型结构（R1 前 3 层 dense、其余 MoE；V4 全 MoE）
 		(l) => (opts.ffnId === 'auto' ? ffnIdFor(model, l) : opts.ffnId),
 		// V4.1 的 engram：`cfg.engram_layer_ids` 声明的层才解析（forward 不认识插件名，
 		// 解析器由这里注入——与 resolveAttn 同一模式）
@@ -811,11 +815,14 @@ export function buildLlmFlow(opts: LlmFlowOptions): LlmFlowResult {
 	if (attnOutput) outputs.push(attnOutput);
 	if (plainRes) outputs.push({ stage: residualStage, steps: [plainRes[0]] }); // 普通残差：紧跟注意力
 	if (mhcRes) outputs.push({ stage: residualStage, steps: [mhcRes[2]] }); // mhc-post-attn
+	// FFN 前的两步（门控 + pre 混合 → RMSNorm）必须在 FFN **之前**：它们的输出就是 FFN 的输入
+	if (mhcRes) {
+		outputs.push({ stage: residualStage, steps: [mhcRes[3]] }); // mhc-gates-ffn
+		outputs.push({ stage: residualStage, steps: [mhcRes[4]] }); // mhc-pre-ffn（混合 + RMSNorm → X）
+	}
 	if (ffnOutput) outputs.push(ffnOutput);
 	if (plainRes) outputs.push({ stage: residualStage, steps: [plainRes[1]] }); // 普通残差：紧跟 FFN
 	if (mhcRes) {
-		outputs.push({ stage: residualStage, steps: [mhcRes[3]] }); // mhc-gates-ffn（FFN 前）
-		outputs.push({ stage: residualStage, steps: [mhcRes[4]] }); // mhc-pre-ffn
 		outputs.push({ stage: residualStage, steps: [mhcRes[5]] }); // mhc-post-ffn
 		outputs.push({ stage: residualStage, steps: [mhcRes[6]] }); // mhc-head
 	}

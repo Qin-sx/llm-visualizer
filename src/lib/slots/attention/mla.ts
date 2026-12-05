@@ -56,6 +56,8 @@ export interface MlaTrace {
 	// ── Q 的低秩路径 ──────────────────────────────
 	cQ: Mat;
 	cQNorm: Mat;
+	/** [seq, n_h·qk_head_dim]，上投影的原始输出（**RoPE 之前**） */
+	qRaw: Mat;
 	/** [seq, n_h·qk_head_dim]，RoPE 已写回 */
 	qFlat: Mat;
 	/** [head][seq][qk_head_dim] */
@@ -297,6 +299,7 @@ export const mla: SemanticsSpec<MlaTrace> = {
 			x,
 			cQ,
 			cQNorm,
+			qRaw,
 			qFlat,
 			q,
 			qNope,
@@ -335,6 +338,8 @@ export const mla: SemanticsSpec<MlaTrace> = {
 		const realSeq = S;
 		const realQk = R.num_heads * (R.head_dim + R.rope_head_dim);
 		const realKv = R.num_heads * (R.head_dim + R.v_head_dim);
+		/** 各头输出拼起来的真实宽度：只有 v 维，不含 nope/rope 段（W_O 的输入侧） */
+		const realOut = R.num_heads * R.v_head_dim;
 
 		const X_REF = {
 			name: 'X',
@@ -423,9 +428,9 @@ export const mla: SemanticsSpec<MlaTrace> = {
 								name: 'q',
          tone: 'head',
 								shape: [S, H * dqk],
-								data: trace.qFlat,
+								data: trace.qRaw,
 								realShape: [realSeq, realQk],
-								label: `↓ 按头切开后，每头前 ${dn} 列是 nope、后 ${dr} 列是 rope`
+								label: `↓ 上投影的原始输出（还没过 RoPE）；按头切开后，每头前 ${dn} 列是 nope、后 ${dr} 列是 rope`
 							}
 						}
 					},
@@ -706,7 +711,7 @@ export const mla: SemanticsSpec<MlaTrace> = {
 				id: 'mla-out',
 				diagram: flow(['attn']),
 				kind: 'CONCAT',
-				label: `${H} 个头各 ${dv} 维拼成 ${H * dv} 维，再过输出投影回到 ${D} 维。注意真实这里是 「${realKv} → ${R.d_model} 的降维」，不是方阵`,
+				label: `${H} 个头各 ${dv} 维拼成 ${H * dv} 维，再过输出投影回到 ${D} 维。注意真实这里是 「${realOut} → ${R.d_model} 的降维」，不是方阵`,
 				formula: 'u=W^{O}\\,\\mathrm{Concat}(O_1,\\dots,O_H)',
 				tensors: [
 					{
@@ -726,12 +731,12 @@ export const mla: SemanticsSpec<MlaTrace> = {
         tone: 'result',
 							shape: [S, H * dv],
 							data: trace.concat,
-							realShape: [realSeq, realKv],
+							realShape: [realSeq, realOut],
 							label: '← 下面这次矩阵乘的左操作数就是它'
 						},
 						then: {
 							op: '× W_O',
-							b: ref('W_O', Wo, [H * dv, D], [realKv, R.d_model], 'weight'),
+							b: ref('W_O', Wo, [H * dv, D], [realOut, R.d_model], 'weight'),
 							result: {
 								name: 'u',
          tone: 'result',

@@ -20,7 +20,7 @@ import {
 	transpose,
 	type Mat
 } from '$lib/core/mat';
-import type { SemanticsSpec } from '$lib/core/types';
+import type { DataflowEdge, DataflowNode, DataflowSpec, SemanticsSpec } from '$lib/core/types';
 import { REAL_R1 } from '$lib/model/config';
 
 interface MhaWeights {
@@ -55,6 +55,14 @@ export interface MhaTrace {
 }
 
 const NEG_INF = Number.NEGATIVE_INFINITY;
+
+/** 取这张数据流图、把本步正在算的节点标出来（各步共用同一张图，只换高亮） */
+function flow(active: string[], hint?: string): DataflowSpec {
+	return { nodes: MHA_DIAGRAM_NODES, edges: MHA_DIAGRAM_EDGES, active, hint: hint ?? MHA_HINT };
+}
+
+const MHA_HINT =
+	'X 在左边；W_q / W_k / W_v 三路投影出 Q / K / V（各自按头切开），Q·Kᵀ 得到分数矩阵 S，掩码 + 逐行 softmax 得到 P，再乘 V 得到每头的 O_h，拼接后过 W_O 就是这一层的输出。';
 
 export const mha: SemanticsSpec<MhaTrace> = {
 	id: 'mha',
@@ -161,6 +169,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 1. Q 投影 ─────────────────────────────────
 			{
 				id: 'attn-q',
+				diagram: flow(['x', 'q']),
 				kind: 'PROJECT',
 				label: `把输入 X 投影成 Q —— 就是一次矩阵乘`,
 				formula: 'Q=XW_Q',
@@ -193,6 +202,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 2. K 投影 ─────────────────────────────────
 			{
 				id: 'attn-k',
+				diagram: flow(['x', 'k']),
 				kind: 'PROJECT',
 				label: `K 的计算过程和上一步的 Q 完全相同，只是权重矩阵换成 W_K`,
 				formula: 'K=XW_K',
@@ -218,6 +228,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 3. V 投影 ─────────────────────────────────
 			{
 				id: 'attn-v',
+				diagram: flow(['x', 'v']),
 				kind: 'PROJECT',
 				label: `V 也一样：同一个 X，换成 W_V`,
 				formula: 'V=XW_V',
@@ -243,6 +254,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 4. 算注意力分数 ───────────────────────────
 			{
 				id: 'attn-score',
+				diagram: flow(['q', 'k', 'S']),
 				kind: 'MATMUL',
 				label: `第 {{step:attn-q}} 步的 Q 和第 {{step:attn-k}} 步的 K 在这里相遇：每个头各自算 Q·Kᵀ，再除以 √${dh} 缩放。输出第 i 行第 j 列 = 第 i 个 token 对第 j 个 token 的关注分数`,
 				formula: 'S_h=\\frac{Q_h K_h^{\\top}}{\\sqrt{d_h}}',
@@ -289,6 +301,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 5. 掩码 → softmax → P·V（一条链，S_h / P_h 各只画一次） ──
 			{
 				id: 'attn-mask-softmax-av',
+				diagram: flow(['S', 'P', 'v', 'Oh']),
 				kind: 'MASK',
 				label: `掩码 → softmax → 用权重对 V 加权求和：先把 j > i 的分数置为 ∅（≈ −∞：softmax 后权重为 0），再逐行归一化成权重 P，最后 P·V 得到本头的输出。三段按先后顺序算`,
 				formula:
@@ -343,6 +356,7 @@ export const mha: SemanticsSpec<MhaTrace> = {
 			// ── 6. 拼接 → 输出投影（一条链，Concat 只画一次） ──
 			{
 				id: 'attn-out',
+				diagram: flow(['Oh', 'u']),
 				kind: 'CONCAT',
 				label: `${H} 个头各自算出 ${dh} 维的输出，横向拼接成 ${D} 维，再把拼接结果过一次输出投影得到本层输出。两段按先后顺序算`,
 				formula:
@@ -386,3 +400,26 @@ export const mha: SemanticsSpec<MhaTrace> = {
 		];
 	}
 };
+
+export const MHA_DIAGRAM_NODES: DataflowNode[] = [
+	{ id: 'x', label: 'X', sub: '[S × d] 输入', col: 0, row: 1, tone: 'input' },
+	{ id: 'q', label: 'Q', sub: '每头 d_h', col: 2, row: 0, tone: 'head' },
+	{ id: 'k', label: 'K', sub: '每头 d_h', col: 2, row: 2, tone: 'head' },
+	{ id: 'v', label: 'V', sub: '每头 d_h', col: 2, row: 4, tone: 'head' },
+	{ id: 'S', label: 'S', sub: 'Q·Kᵀ/√d_h', col: 3, row: 0, tone: 'result' },
+	{ id: 'P', label: 'P', sub: '掩码 + softmax', col: 4, row: 0, tone: 'result' },
+	{ id: 'Oh', label: 'O_h', sub: 'P·V', col: 4, row: 2, tone: 'result' },
+	{ id: 'u', label: 'u', sub: 'Concat → W_O', col: 5, row: 2, tone: 'result' }
+];
+
+export const MHA_DIAGRAM_EDGES: DataflowEdge[] = [
+	{ from: 'x', to: 'q', label: 'W_q' },
+	{ from: 'x', to: 'k', label: 'W_k' },
+	{ from: 'x', to: 'v', label: 'W_v', routeOffset: 34 },
+	{ from: 'q', to: 'S' },
+	{ from: 'k', to: 'S', routeOffset: 20 },
+	{ from: 'S', to: 'P' },
+	{ from: 'P', to: 'Oh', label: '× V' },
+	{ from: 'v', to: 'Oh', label: 'V_h', routeOffset: 30 },
+	{ from: 'Oh', to: 'u', label: 'W_O' }
+];

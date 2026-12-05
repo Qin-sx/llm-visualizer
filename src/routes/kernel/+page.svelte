@@ -33,6 +33,7 @@
 	import MaskView from '$lib/components/common/views/MaskView.svelte';
 	import PlayerBar from '$lib/components/common/Player.svelte';
 	import KernelLinearTab from '$lib/components/kernel/KernelLinearTab.svelte';
+	import KernelSparseTab from '$lib/components/kernel/KernelSparseTab.svelte';
 	import type {
 		MatmulView as MatmulViewSpec,
 		TransformView as TransformViewSpec,
@@ -50,8 +51,8 @@
 	 * 毫无意义，塞进「Attention 实现」下拉只会把两种认知混在一页。
 	 */
 	let cfg = $state<FlashCfg>({ ...FLASH_DEFAULT });
-	/** 页内 tab：FlashAttention / Linear vs MHA */
-	let tab = $state<'fa' | 'linear'>('fa');
+	/** 页内 tab：FlashAttention / Linear vs MHA / 稀疏对比 */
+	let tab = $state<'fa' | 'linear' | 'sparse'>('fa');
 	// SSR 首屏也要有内容：同步算一次 trace 与 FA1 循环程序
 	// svelte-ignore state_referenced_locally
 	let trace = $state<FlashTrace>(computeFlash(cfg));
@@ -524,7 +525,13 @@
 	<header>
 		<div class="brand">
 			<h1>LLM<span>Visualizer</span></h1>
-			<p>内核机制 · FlashAttention：分块、online softmax 与 HBM 访问量</p>
+			<p>
+				内核机制 · {tab === 'fa'
+					? 'FlashAttention：分块、online softmax 与 HBM 访问量'
+					: tab === 'linear'
+						? 'Linear vs MHA：同一份 Q/K/V 的三种算法'
+						: '稀疏注意力：四个模型在哪一步分叉'}
+			</p>
 		</div>
 		<div class="hdr-right">
 			<TopNav active="kernel" />
@@ -535,6 +542,7 @@
 	<div class="ktabs">
 		<button class:on={tab === 'fa'} onclick={() => (tab = 'fa')}>FlashAttention</button>
 		<button class:on={tab === 'linear'} onclick={() => (tab = 'linear')}>Linear vs MHA</button>
+		<button class:on={tab === 'sparse'} onclick={() => (tab = 'sparse')}>稀疏对比</button>
 	</div>
 
 	{#if tab === 'fa'}
@@ -1089,8 +1097,10 @@
 			}}
 		/>
 	</footer>
-	{:else}
+	{:else if tab === 'linear'}
 	<KernelLinearTab />
+	{:else}
+	<KernelSparseTab />
 	{/if}
 </main>
 
