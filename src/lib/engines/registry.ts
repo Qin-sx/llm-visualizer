@@ -1,7 +1,7 @@
 /**
  * 「引擎对比」页唯一的数据表：三列对照。
  *
- * 这一页不放动画——每条流程的画法在页面下方的四张全图里，
+ * 这一页不放动画——每条流程的画法在页面下方的六张全图里，
  * 这里只负责"同一件事，三种答案"的横向对齐。
  */
 export const ENGINE_COMPARE: { key: string; core: string; diff: string; omni: string }[] = [

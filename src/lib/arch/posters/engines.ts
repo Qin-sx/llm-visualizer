@@ -167,18 +167,17 @@ const coreLane: PosterNode[] = [
 	)
 ];
 
-// B 的示意时间线：T 步严格串行，颜色从"最噪"走到"最干净"
-const diffLane: PosterNode[] = Array.from({ length: 6 }, (_, i) =>
-	tick(
-		`diff-l${i}`,
-		CX[1] + 20 + i * 40,
-		210,
-		34,
-		20,
-		i < 2 ? 'state' : i < 5 ? 'white' : 'out',
-		`s${i + 1}`
-	)
-);
+// B 的示意时间线：先有一次编码，再有 T 步严格串行，最后解码一次。
+// 颜色跟着"这一步是谁在算"走 —— 编码 = 浅绿（同「prompt → 编码器」），
+// 每一去噪步 = 橙（同「DiT × T」），解码 = 绿（同「VAE 出图」）。
+// 噪声从多到少是数值变化，画在页面下方的 B 图里，这里不靠颜色深浅去表达。
+const diffLane: PosterNode[] = [
+	tick('diff-l-enc', CX[1] + 20, 210, 44, 20, 'ffn', '编码'),
+	...Array.from({ length: 4 }, (_, i) =>
+		tick(`diff-l${i}`, CX[1] + 70 + i * 40, 210, 34, 20, 'attn', `s${i + 1}`)
+	),
+	tick('diff-l-vae', CX[1] + 230, 210, 44, 20, 'out', 'VAE')
+];
 
 // C 的示意时间线：三条轨各自出东西，叠着看才是"流"
 const omniLane: PosterNode[] = [

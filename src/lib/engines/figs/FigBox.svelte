@@ -1,7 +1,7 @@
 <script lang="ts">
 	/**
 	 * 流程图里的一个框：标题 + 可选副标题，居中。
-	 * 只用 `<g>`，由父级 SVG 决定 viewBox 与 marker——四张图共用同一套外观。
+	 * 只用 `<g>`，由父级 SVG 决定 viewBox 与 marker——各张全图共用同一套外观。
 	 */
 	import { TONES } from '$lib/arch/theme';
 	import type { Tone } from '$lib/arch/types';

@@ -13,7 +13,7 @@
 
 	const rails = [
 		{ y: 104, label: '进程 1 · 预处理 / 编码' },
-		{ y: 180, label: '进程 2 · 语言阶段' },
+		{ y: 180, label: '进程 2 · 语言阶段（文本 + 语音两路）' },
 		{ y: 256, label: '进程 3 · 声码' }
 	];
 	// 三条轨左右错开：编码在前、token 次之、声码块最后——因果顺序要看得出来
@@ -60,14 +60,17 @@
 			<text x="64" y={r.y + 27} dominant-baseline="middle" font-size="11" font-weight="650" fill="#334155">{r.label}</text>
 		{/each}
 
-		<!-- 进程 1 -->
-		<FigBox x={300} y={115} w={180} h={32} title="编码一次" sub="" tone="ffn" fs={11} />
+		<!-- 进程 1：轮次闸门 + 编码 -->
+		<FigBox x={210} y={113} w={96} h={36} title="轮次闸门" sub="用户说完才开算" tone="white" fs={10} />
+		<path d="M 308 131 H 316" fill="none" stroke={FLOW} stroke-width="1.3" marker-end="url(#omni-flow)" />
+		<FigBox x={320} y={113} w={160} h={36} title="编码一次" sub="" tone="ffn" fs={11} />
 
-		<!-- 进程 2：token 流 -->
+		<!-- 进程 2：token 流 → 文本（另一路出口） -->
 		{#each Array.from({ length: 6 }, (_, i) => i) as i (i)}
 			<FigBox x={tokenX(i)} y={191} w={64} h={32} title={`t${i + 1}`} tone="io" fs={11} />
 		{/each}
-		<text x={tokenX(6)} y={207} dominant-baseline="middle" font-size="10" fill={DIM}>… 一个接一个</text>
+		<path d="M 936 207 H 946" fill="none" stroke={FLOW} stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#omni-flow)" />
+		<FigBox x={948} y={191} w={96} h={32} title="文本" sub="" tone="ffn" fs={9.8} />
 
 		<!-- 进程 3：声码按块推进 -->
 		{#each Array.from({ length: 3 }, (_, i) => i) as i (i)}
@@ -78,9 +81,7 @@
 		<!-- 进程边界 -->
 		{#each [169, 245] as y, i (y)}
 			<line x1="48" y1={y} x2="1056" y2={y} stroke={LOOP} stroke-width="1.3" stroke-dasharray="7 5" opacity="0.75" />
-			<text x="1052" y={y + 9} text-anchor="end" font-size="9.5" fill={LOOP}
-				>进程边界 · 只能搬张量（共享内存 / 显存直传 / 网卡）</text
-			>
+			<text x="1052" y={y - 6} text-anchor="end" font-size="9.2" fill={LOOP}>进程边界 · 只能搬张量</text>
 		{/each}
 
 		<!-- 谁在调度 -->
@@ -128,12 +129,12 @@
 		<text x="576" y="440" font-size="10.5" fill={DIM}>每块到齐就立刻播，所以能边算边播；一旦抖动，播放就会空在那里。</text>
 		<text x="576" y="458" font-size="10.5" fill={LOOP}>包 1 到齐 = 首包时间（TTFA）：第一个能播出去的块。</text>
 
-		<text x="24" y="502" font-size="11.5" fill={LOOP}>一次请求跨几个进程：看起来是"一个模型"，其实是几段流水线接力。</text>
+		<text x="24" y="502" font-size="11.5" fill={LOOP}>一次请求跨几个进程：看起来像一个模型，实际是几段流水线接力。</text>
 		<text x="24" y="524" font-size="11.5" fill="#334155">A 和 B 各自还是发动机；C 是变速箱——不改变缸内怎么烧，只决定动力怎么传。</text>
 	</svg>
 	<figcaption>
-		<b>C · 逐 stage。</b>控制面只排顺序，三条进程轨各跑各的调度器，轨与轨之间只传张量；
-		所以「快」的瓶颈从单卡算力挪到了进程间的搬运和首包延迟上。
+		<b>C · 逐 stage：一轮语音对话。</b>轮次闸门放行后，编码、语言、声码三条进程轨各跑各的调度器，
+		轨与轨之间只传张量，文本和音频两路同时流出——所以「快」的瓶颈从单卡算力挪到了进程间搬运和首包延迟上。
 		（三个进程是默认拆法；也可以把相邻 stage 合进同一个进程，省掉一次搬运。）
 	</figcaption>
 </figure>

@@ -10,7 +10,7 @@
 	const H = 424;
 
 	const tokX = (i: number) => 194 + i * 30;
-	const stepX = (i: number) => 150 + i * 30;
+	const stepX = (i: number) => 194 + i * 30;
 	const thoughtX = (i: number) => 236 + i * 51;
 	const chunkX = (i: number) => 320 + i * 66;
 </script>
@@ -26,9 +26,9 @@
 			</marker>
 		</defs>
 
-		<!-- 首包位置：画在最底层，当一根时间参考线 -->
-		<line x1="320" y1="44" x2="320" y2="238" stroke={LOOP} stroke-width="1.3" stroke-dasharray="5 4" opacity="0.75" />
-		<text x="324" y="40" font-size="9.5" fill={LOOP}>C 的首包：第一段能播的音频</text>
+		<!-- 首包位置：只标在 C 这一行，不跨越 A / B -->
+		<line x1="320" y1="176" x2="320" y2="240" stroke={LOOP} stroke-width="1.3" stroke-dasharray="5 4" opacity="0.8" />
+		<text x="324" y="168" font-size="9.5" fill={LOOP}>C 的首包：声码块 1 一出来就能播（A、B 没有这一步）</text>
 
 		<!-- A -->
 		<text x="24" y="60" font-size="11.5" font-weight="700" fill="#0f172a">A · 逐 token</text>
@@ -44,6 +44,8 @@
 		<!-- B -->
 		<text x="24" y="128" font-size="11.5" font-weight="700" fill="#0f172a">B · 逐去噪步</text>
 		<text x="24" y="144" font-size="10" fill={DIM}>T 次去噪</text>
+		<rect x="150" y="118" width="36" height="30" rx="5" fill={FIG.ffn.fill} stroke={FIG.ffn.stroke} />
+		<text x="168" y="133" text-anchor="middle" dominant-baseline="middle" font-size="8.5" fill={FIG.ffn.fg}>编码</text>
 		{#each Array.from({ length: 8 }, (_, i) => i) as i (i)}
 			<rect
 				x={stepX(i)}
@@ -51,14 +53,14 @@
 				width="24"
 				height="30"
 				rx="4"
-				fill={i < 2 ? FIG.state.fill : i < 5 ? '#fdecec' : '#f8fafc'}
-				stroke={FIG.state.stroke}
+				fill={FIG.attn.fill}
+				stroke={FIG.attn.stroke}
 				stroke-width="1.1"
 			/>
 		{/each}
-		<rect x="396" y="118" width="70" height="30" rx="6" fill={FIG.out.fill} stroke={FIG.out.stroke} />
-		<text x="431" y="133" text-anchor="middle" dominant-baseline="middle" font-size="9.5" fill={FIG.out.fg}>解码一次</text>
-		<text x="476" y="137" dominant-baseline="middle" font-size="9.5" fill={DIM}>前面整段都在改同一张 latent</text>
+		<rect x="446" y="118" width="70" height="30" rx="6" fill={FIG.out.fill} stroke={FIG.out.stroke} />
+		<text x="481" y="133" text-anchor="middle" dominant-baseline="middle" font-size="9.5" fill={FIG.out.fg}>解码一次</text>
+		<text x="526" y="137" dominant-baseline="middle" font-size="9.5" fill={DIM}>中间整段都在改同一张 latent</text>
 
 		<!-- C -->
 		<text x="24" y="194" font-size="11.5" font-weight="700" fill="#0f172a">C · 逐 stage</text>
@@ -80,7 +82,7 @@
 
 		<!-- 时间轴 -->
 		<line x1="146" y1="252" x2="1024" y2="252" stroke={FLOW} stroke-width="1.4" marker-end="url(#tl-flow)" />
-		<text x="146" y="268" font-size="9.5" fill={DIM}>真正的时间 →（三条都从收到请求那一刻开始画）</text>
+		<text x="146" y="268" font-size="9.5" fill={DIM}>时间 →（三条都从收到请求那一刻开始画）</text>
 
 		<!-- 包含关系 -->
 		<rect x="24" y="290" width="500" height="118" rx="12" fill="#f8fafc" stroke={LEAD} stroke-dasharray="6 5" />
@@ -89,14 +91,14 @@
 		<FigBox x={272} y={322} w={232} h={68} title="单模型引擎" sub="逐去噪步" tone="attn" fs={12} />
 
 		<!-- 怎么读 -->
-		<text x="556" y="306" font-size="10.5" fill="#334155">· 先问清"结果"是什么：A 是一个 token，B 是整张图，C 是一段能播的音频。</text>
+		<text x="556" y="306" font-size="10.5" fill="#334155">· 三条线量的不是同一种东西：A 一个 token、B 整张图、C 一段能播的音频。</text>
 		<text x="556" y="330" font-size="10.5" fill="#334155">· A 的尾巴长：KV 越长每步越贵；B 没有尾巴，但每一步都贵。</text>
 		<text x="556" y="354" font-size="10.5" fill="#334155">· C 的首包晚于 A 的第一个 token——它还要多走编码和声码两段。</text>
-		<text x="556" y="378" font-size="10.5" fill="#334155">· 但它比"整段合成完再播"早得多，这才是拆 stage 换来的。</text>
-		<text x="556" y="402" font-size="10.5" fill={LOOP}>· 不是三选一：C 的进程里装的正是 A 和 B 那种引擎。</text>
+		<text x="556" y="378" font-size="10.5" fill="#334155">· C 的首包比"整段合成完再播"早得多，这部分收益来自拆 stage。</text>
+		<text x="556" y="402" font-size="10.5" fill={LOOP}>· 三者不是三选一：C 的每个进程里跑的都是 A 或 B 那样的引擎。</text>
 	</svg>
 	<figcaption>
-		<b>D · 对齐来看。</b>上面三行是同一个请求的三条时间线；下面这张嵌套图说明三层是「包含」而不是「并列」。
+		<b>对齐来看。</b>上面三行是同一个请求的三条时间线；下面这张嵌套图说明三层是「包含」而不是「并列」。
 	</figcaption>
 </figure>
 
