@@ -2,6 +2,7 @@
 	import type { MtpPhase } from '$lib/mtp/program';
 	import type { Rung } from '$lib/mtp/lineage';
 	import BaseCols from './BaseCols.svelte';
+	import { R } from '$lib/mtp/cols';
 
 	/**
 	 * DFlash 的专用图。
@@ -17,6 +18,7 @@
 	const ORDER = ['in', 'draft', 'verify', 'gain'];
 	const idx = $derived(Math.max(0, ORDER.indexOf(phase.id)));
 	const b = $derived(Math.max(0, Math.min(1, progress)));
+
 	const ramp = (t: number, span = 0.12) => Math.max(0, Math.min(1, (b - t) / span));
 	const rev = (stage: number, dep: number, span = 0.14) =>
 		idx > stage ? 1 : idx < stage ? 0.45 : 0.55 + 0.45 * ramp(dep, span);
@@ -58,7 +60,7 @@
 {/snippet}
 
 <svg
-	viewBox="0 -92 1200 652"
+	viewBox="0 -92 1200 580"
 	class="df"
 	role="img"
 	aria-label="DFlash：主模型 + 一次出整块的块扩散起草器"
@@ -72,6 +74,8 @@
 	<!-- ===== 顶部：target 特征怎么来，又怎么注入 ===== -->
 	<g style="opacity:{rev(1, 0.02)}">
 		<text x="30" y="-72" class="fs-h">target 侧：从主干里抽 5 层 h，融合成一个 d 维特征</text>
+		<path d={`M40,${R.trunk.y + R.trunk.h / 2} H18 V-20 H105 V-30`} class="ext" marker-end="url(#dfArB)" />
+		<text x="24" y="-6" class="ext-lbl">从主干抽 5 层 h</text>
 		<rect x="30" y="-60" width="150" height="32" rx="7" class="fx" />
 		<text x="105" y="-47" class="fx-t">主干第 2 层 … 倒数第 3 层</text>
 		<text x="105" y="-36" class="fx-s">均匀取 5 层，每层一个 h</text>
@@ -88,9 +92,9 @@
 		<rect x="474" y="-60" width="72" height="32" rx="7" class="fx key" />
 		<text x="510" y="-41" class="fx-t key">H_t</text>
 		<!-- 从 H_t 绕到起草器右侧，注入每一层的 K/V -->
-		<path d="M550,-44 H604 V212 H572" class="inj" marker-end="url(#dfArB)" />
-		<text x="608" y="40" class="inj-lbl">注入每一层的</text>
-		<text x="608" y="52" class="inj-lbl">K / V</text>
+		<path d="M550,-44 H594 V212 H582" class="inj" marker-end="url(#dfArB)" />
+		<text x="604" y="40" class="inj-lbl">注入每一层的</text>
+		<text x="604" y="52" class="inj-lbl">K / V</text>
 	</g>
 
 	<BaseCols
@@ -101,7 +105,6 @@
 		mainTrunk={['主干网络', '一次前向', '最后几层特征要留下来']}
 		cols={COLS}
 		moduleBody={mod}
-		feed={false}
 		join="direct"
 		hlink={false}
 	/>
@@ -150,12 +153,6 @@
 		<text x="654" y="466" class="cb ok">比 EAGLE-3 再快约 2.5×（ICML 2026）</text>
 	</g>
 
-	<text x="30" y="516" class="note">
-		和 LLaDA 的区别：LLaDA 是「用 T 步把一整块改到位」，DFlash 是「起草器只跑一次出整块，然后交给 target 验」——一个靠迭代，一个靠条件。Emb 与 LM head 直接借 target 的并冻结，只训这 5 层。
-	</text>
-	<text x="30" y="538" class="note">
-		和 EAGLE-3 的关键差别：EAGLE-3 把 target 特征拼在输入端，层一深就被稀释；DFlash 把融合后的 H_t 注入每一层的 K/V —— 所以它敢用 5 层。
-	</text>
 </svg>
 
 <style>
@@ -208,6 +205,18 @@
 	}
 	.inj-lbl {
 		font-size: 9px;
+		font-weight: 700;
+		fill: #1d4ed8;
+	}
+	.ext {
+		stroke: #2563eb;
+		stroke-width: 1.3;
+		fill: none;
+		stroke-dasharray: 4 3;
+		opacity: 0.9;
+	}
+	.ext-lbl {
+		font-size: 8.5px;
 		font-weight: 700;
 		fill: #1d4ed8;
 	}
@@ -333,9 +342,5 @@
 	}
 	.cb.ok {
 		fill: #047857;
-	}
-	.note {
-		font-size: 10px;
-		fill: #94a3b8;
 	}
 </style>

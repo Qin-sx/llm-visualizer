@@ -344,6 +344,27 @@
 					/>
 				{/if}
 			</g>
+			{#if k === 1}
+				{@const f0 = idx < 1 ? 0 : idx > 1 ? 1 : Math.max(0, Math.min(1, (b - 0.02) / 0.08))}
+				{@const p0 = feedAt(0, f0)}
+				<g style="opacity:{idx >= 1 ? 1 : 0.45}">
+					<path d={feedD(0)} class="feed-ghost" />
+					<path
+						d={feedD(0)}
+						class="feed"
+						pathLength="100"
+						stroke-dasharray="100"
+						stroke-dashoffset={100 - f0 * 100}
+						marker-end={f0 > 0.97 ? 'url(#sdArO)' : undefined}
+					/>
+					{#if f0 > 0.01 && f0 < 0.99}
+						<circle cx={p0[0]} cy={p0[1]} r="7" class="feed-halo" />
+						<circle cx={p0[0]} cy={p0[1]} r="3.4" class="feed-dot" />
+						<text x={p0[0] + 9} y={p0[1] - 7} class="feed-t">{NEXT}</text>
+					{/if}
+					<text x={XX[1] - 22} y={R.chip.y - 6} class="feed-hd">词喂回去</text>
+				</g>
+			{/if}
 			{#if k < 3}
 				{@const f = idx < 1 ? 0 : idx > 1 ? 1 : Math.max(0, Math.min(1, (b - (t0 + 0.2)) / 0.09))}
 				{@const pt = feedAt(k, f)}
@@ -404,6 +425,7 @@
 			/>
 			<text x={(XC[0] + XC[1]) / 2 + 8} y={R.hpill.y + 4} class="hlab">h⁰</text>
 		</g>
+
 	{:else}
 		<g style="opacity:{rev(1, 0.02)}">
 			<rect x={XC[1] - R.tok.w / 2} y={R.tok.y} width={R.tok.w} height={R.tok.h} rx="8" class="chip-in draft" />
@@ -535,6 +557,7 @@
 			<text x={(XC[0] + XC[1]) / 2 + 8} y={R.hpill.y + 4} class="hlab">h⁰</text>
 		</g>
 
+
 		{#if tree}
 			<g style="opacity:{rev(1, 0.8)}">
 				<path d={feed1.d} class="feed" marker-end="url(#sdArB)" />
@@ -584,6 +607,7 @@
 			{/if}
 		</g>
 	{/each}
+
 </svg>
 
 <style>

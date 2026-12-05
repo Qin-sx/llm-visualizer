@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { createMtpPlayer, cursorAt, type MtpCursor, type MtpPhase, type MtpPlayer, type MtpProgram } from '$lib/mtp/program';
 	import TopNav from '$lib/components/common/TopNav.svelte';
+	import Emph from '$lib/components/common/Emph.svelte';
 	import PlayerBar from '$lib/components/common/Player.svelte';
 	import InferDraft from '$lib/components/speculative/InferDraft.svelte';
 	import InferVerify from '$lib/components/speculative/InferVerify.svelte';
@@ -16,6 +17,7 @@
 		RUNGS,
 		RUNGS_BY_ID,
 		SEGS,
+		REAL,
 		buildLineageProgram,
 		buildCompareProgram,
 		type RungId
@@ -81,6 +83,28 @@
 		gain: 'speedup'
 	};
 	const mtpPhase = $derived<MtpPhase>({ ...phase, id: MTP_PHASE_MAP[phase.id] ?? phase.id });
+	/**
+	 * 这一步跟别的投机解码方式差在哪。
+	 * 只写「和谁比、差在哪」——同一个问题七站给出的不同答案。
+	 */
+	const cmpNote = $derived(
+		lineageMode === 'compare'
+			? ''
+			: rung.id === 'eagle'
+				? '和 **EAGLE-2 / MTP** 比：这里 γ 个草稿要跑 γ 次前向，但每次都是**同一个头、同一份 KV**（只往右追加）；MTP 的草稿是严格的一条链（同一个模块连跑，第 k 个词必须等第 k−1 个算完），EAGLE-2 则把草稿铺成树、一次验多路。'
+				: rung.id === 'eagle2'
+					? '和 **EAGLE** 比：草稿从一条链变成一棵树 —— 扩展时一支变多支，再用 target 打分把没把握的剪掉；验证时整棵树一次前向就够（tree attention）。和 **MTP** 比：同样是同一组权重连跑多次，但草稿铺成一棵树，不是一条链。'
+					: rung.id === 'mtp'
+						? '和 **EAGLE 系列**比，差在三处：\n① **从哪来** —— MTP 的模块**跟着预训练一起长出来**（DeepSeek-V3 只训了一个 nextn 模块，`num_nextn_predict_layers = 1`）；EAGLE / EAGLE-2 / EAGLE-3 是事后**另训一个起草头**。\n② **吃什么** —— 上一深度的 `h` 与下一个词的 `Emb` 各自 RMSNorm 后拼接，再经 `2d → d` 的融合投影压回 `d`；EAGLE 的输入是 `[h, Emb(t)]`，形状同构，但这里喂的是**自己上一深度**的 `h`。\n③ **一个还是多个** —— 推理时同一个模块连跑 γ 次、每步只追加一格；只有 checkpoint 训了多层 nextn，才会每步换一个模块、各带一份 KV。'
+						: rung.id === 'eagle3'
+							? '用的是**和 EAGLE-2 同一棵草稿树**，差别全在「② 头里怎么算」：输入从「主干最后一层 h⁰」换成「浅 8 / 中 16 / 深 32 三层融合」，训练目标从「猜下一步的特征」换成「直接预测 token」。头更准 → 接受率更高 → 树也敢更深（评测里 6 → 8），这是它把上限抬到 6.5× 的来源。'
+							: rung.id === 'llada'
+								? '和其余六站根本不同：它**没有草稿、也没有那一次验证** —— 整块位置在 T 步里去噪，边填边改；快慢靠阈值（S / Q 两个模式）调，不靠接受率。'
+								: rung.id === 'dflash'
+									? '和 **EAGLE-3** 比：EAGLE-3 把 target 特征拼在输入端，层一深就被稀释；DFlash 把 context 特征**注入每一层的 K/V**，所以敢用 5 层、一次前向出整块。和 **DSpark** 比：DFlash 块内双向、硬出整块；DSpark 多一道 Markov 修正与 confidence 截断。'
+									: '和 **DFlash** 比：同样一次前向铺满整块，但 DSpark 多两件东西 —— **Markov 头**按前一格定下的词修正分布、**confidence** 逐格自评，低于阈值的不送验（5 个位置只验 4 个）。和 **MTP** 比：MTP 是严格链式、一个模块一次押一个词；这里是独立的 3 层 drafter，一次铺满整块。'
+	);
+
 	const progress = $derived(cursor.progress);
 	const overall = $derived((phase.startMs + progress * phase.durationMs) / activeProgram.totalMs);
 
@@ -116,13 +140,14 @@
 		lineageMode = m;
 	}
 
-	/** 图上手拖 → 放大到共享播放条的对应位置 */
+	/** 图上手拖 / 站内开关 → 跳到当前这条时间轴上的对应位置 */
 	function seekPhase(id: string, r: number) {
-		const p = compareProgram.phases.find((x) => x.id === id);
+		const prog = activeProgram;
+		const p = prog.phases.find((x) => x.id === id);
 		if (!p) return;
 		player?.pause();
 		playing = false;
-		player?.seekRatio((p.startMs + r * p.durationMs) / compareProgram.totalMs);
+		player?.seekRatio((p.startMs + r * p.durationMs) / prog.totalMs);
 	}
 </script>
 
@@ -196,6 +221,9 @@
 				<span class="shape-note">
 					七站同屏 · 上排看「要等几段」，下排看「谁能看见谁」，点站名或「看这一站 →」进单站
 				</span>
+				<span class="real-note">
+					矩阵里左边 4 列是「已落地的前缀」，真实是整段提示（几百到几千个 token）；右边 4 列才是这一轮要起草的 4 个位置。
+				</span>
 			</div>
 		{:else}
 			<div class="figs">
@@ -228,7 +256,7 @@
 					{:else if rung.id === 'eagle3'}
 						<TreeStage variant="eagle3" {rung} {phase} {progress} />
 					{:else if rung.id === 'llada'}
-						<LladaStage {rung} {phase} {progress} />
+						<LladaStage {rung} {phase} {progress} onseek={seekPhase} />
 					{:else if rung.id === 'dflash'}
 						<DflashStage {rung} {phase} {progress} />
 					{:else if rung.id === 'dspark'}
@@ -268,7 +296,33 @@
 				<span class="shape-note">{rung.name} · {rung.tagline}</span>
 				<button class="backlink" onclick={() => pickMode('compare')}>← 回到七站对照</button>
 			</div>
+			<p class="real-note">{REAL[rung.id]}</p>
 		{/if}
+
+		<section class="explain" class:solo={!cmpNote} aria-label="这一步的说明">
+			<div class="ex-main">
+				<p class="ex-k">这一步在做什么</p>
+				<h3 class="ex-t">{phase.title}</h3>
+				<p class="ex-h">{phase.hint}</p>
+				<ul class="ex-list">
+					{#each phase.detail as d (d)}
+						<li><Emph text={d} /></li>
+					{/each}
+				</ul>
+			</div>
+
+			{#if cmpNote}
+				<div class="ex-side">
+					<p class="ex-k ex-k-alt">和其他投机解码方式比</p>
+					<p class="ex-cmp"><Emph text={cmpNote} /></p>
+					<div class="ex-gain">
+						<span class="eg-k">加速</span>
+						<b class="eg-v">{rung.gain}</b>
+						<span class="eg-s">{rung.gainSub}</span>
+					</div>
+				</div>
+			{/if}
+		</section>
 	</section>
 
 	<footer>
@@ -382,6 +436,122 @@
 		border-top: 1px dashed #e2e8f0;
 		margin-top: 0.2rem;
 	}
+	/* 示意值与真实值的对照 */
+	.real-note {
+		margin: 0.45rem 0 0;
+		padding: 0.4rem 0.6rem;
+		border-left: 2px solid #c7d2fe;
+		background: #f8faff;
+		border-radius: 0 0.35rem 0.35rem 0;
+		font-size: 0.72rem;
+		line-height: 1.65;
+		color: #64748b;
+	}
+
+	/* 这一步在做什么 / 和其他方式比 —— 图下面那块说明 */
+	.explain {
+		display: grid;
+		grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+		gap: 0.7rem;
+		margin-top: 0.55rem;
+	}
+	.explain.solo {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.ex-main,
+	.ex-side {
+		border: 1px solid #e2e8f0;
+		border-radius: 0.6rem;
+		padding: 0.55rem 0.75rem 0.6rem;
+		background: #ffffff;
+		min-width: 0;
+	}
+	.ex-side {
+		background: #fafbff;
+		border-color: #dbe3f5;
+	}
+	.ex-k {
+		margin: 0 0 0.2rem;
+		font-size: 0.66rem;
+		font-weight: 700;
+		letter-spacing: 0.04em;
+		color: #64748b;
+	}
+	.ex-k-alt {
+		color: #4338ca;
+	}
+	.ex-t {
+		margin: 0;
+		font-size: 0.86rem;
+		font-weight: 700;
+		color: #1e293b;
+	}
+	.ex-h {
+		margin: 0.15rem 0 0;
+		font-size: 0.74rem;
+		color: #64748b;
+	}
+	.ex-list {
+		margin: 0.45rem 0 0;
+		padding: 0;
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: 0.28rem;
+	}
+	.ex-list li {
+		position: relative;
+		padding-left: 0.75rem;
+		font-size: 0.76rem;
+		line-height: 1.65;
+		color: #475569;
+	}
+	.ex-list li::before {
+		content: '';
+		position: absolute;
+		left: 0.12rem;
+		top: 0.62em;
+		width: 4px;
+		height: 4px;
+		border-radius: 50%;
+		background: #c7d2fe;
+	}
+	.ex-list :global(b) {
+		color: #1e293b;
+	}
+	.ex-cmp {
+		margin: 0;
+		font-size: 0.76rem;
+		line-height: 1.7;
+		white-space: pre-line;
+		color: #475569;
+	}
+	.ex-cmp :global(b) {
+		color: #3730a3;
+	}
+	.ex-gain {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.35rem;
+		margin-top: 0.5rem;
+		padding-top: 0.45rem;
+		border-top: 1px dashed #e2e8f0;
+	}
+	.eg-k {
+		font-size: 0.66rem;
+		color: #64748b;
+	}
+	.eg-v {
+		font-size: 0.92rem;
+		color: #4338ca;
+		font-variant-numeric: tabular-nums;
+	}
+	.eg-s {
+		font-size: 0.7rem;
+		color: #94a3b8;
+	}
+
 	/* 单站详情：起草与 verify 两张图，各带自己的边框 */
 	.figs {
 		display: flex;

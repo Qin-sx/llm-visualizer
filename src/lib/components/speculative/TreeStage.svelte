@@ -108,6 +108,44 @@
 	const curCall = $derived(Math.max(0, calls - 1));
 	const io = $derived(CALL_IO[Math.min(CALL_IO.length - 1, curCall)]);
 	const feedNode = $derived(CALLS[Math.min(CALLS.length - 1, curCall)].node);
+	const feedPts = (k: number): number[][] => {
+		const sx = IX[k] + 70;
+		const sy = R.chip.y + R.chip.h;
+		const laneY = sy + 14;
+		const gx = IX[k + 1] - 10;
+		const endY = R.tok.y + R.tok.h / 2;
+		const endX = IX[k + 1] + IW / 2 - R.tok.w / 2 - 3;
+		return [
+			[sx, sy],
+			[sx, laneY],
+			[gx, laneY],
+			[gx, endY],
+			[endX, endY]
+		];
+	};
+	const feedD = (k: number) =>
+		feedPts(k)
+			.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`)
+			.join(' ');
+	const feedAt = (k: number, f: number): number[] => {
+		const pts = feedPts(k);
+		const segs = pts.slice(1).map((pt, i) => {
+			const a = pts[i];
+			return [Math.hypot(pt[0] - a[0], pt[1] - a[1]), a, pt] as [number, number[], number[]];
+		});
+		const total = segs.reduce((n, sg) => n + sg[0], 0);
+		let d = Math.max(0, Math.min(1, f)) * total;
+		for (const [len, a, b] of segs) {
+			if (d <= len) {
+				const t = len === 0 ? 0 : d / len;
+				return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+			}
+			d -= len;
+		}
+		return pts[pts.length - 1];
+	};
+	const feedF = $derived(idx < 1 ? 0 : idx > 1 ? 1 : Math.max(0, Math.min(1, (b - 0.03) / 0.09)));
+	const feedPt = $derived(feedAt(0, feedF));
 	/** 每次调用里，先框输入、再框输出：两段错开，让「喂进去 → 算出来」读得出来 */
 	const curAt = $derived(CALLS[Math.min(CALLS.length - 1, curCall)].at);
 	const fIn = $derived(idx < 1 ? 0 : idx > 1 ? 1 : ramp(curAt, 0.04));
@@ -124,7 +162,7 @@
 </script>
 
 <svg
-	viewBox={`0 0 ${VW} 740`}
+	viewBox={`0 0 ${VW} 676`}
 	class="ts"
 	role="img"
 	aria-label={`${rung.name}：起草头的模块构成、动态草稿树的扩展与打分剪枝`}
@@ -132,6 +170,9 @@
 	<defs>
 		<marker id="tsAr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
 			<path d="M0,0 L10,5 L0,10 z" fill="#94a3b8" />
+		</marker>
+		<marker id="tsArO" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+			<path d="M0,0 L10,5 L0,10 z" fill="#d97706" />
 		</marker>
 		<marker id="tsArB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
 			<path d="M0,0 L10,5 L0,10 z" fill="#2563eb" />
@@ -328,6 +369,24 @@
 		</g>
 	{/if}
 
+	<g style="opacity:{idx >= 1 ? 1 : 0.45}">
+		<path d={feedD(0)} class="feed-ghost" />
+		<path
+			d={feedD(0)}
+			class="feed"
+			pathLength="100"
+			stroke-dasharray="100"
+			stroke-dashoffset={100 - feedF * 100}
+			marker-end={feedF > 0.97 ? 'url(#tsArO)' : undefined}
+		/>
+		{#if feedF > 0.01 && feedF < 0.99}
+			<circle cx={feedPt[0]} cy={feedPt[1]} r="7" class="feed-halo" />
+			<circle cx={feedPt[0]} cy={feedPt[1]} r="3.4" class="feed-dot" />
+			<text x={feedPt[0] + 9} y={feedPt[1] - 7} class="feed-t">{NEXT}</text>
+		{/if}
+		<text x={IX[1] - 22} y={R.chip.y - 6} class="feed-hd">词喂回去</text>
+	</g>
+
 	<!-- ==================== ③ 草稿树 ==================== -->
 	<g style="opacity:{idx < 1 ? 0.72 : rev(1, 0)}">
 		<rect
@@ -469,13 +528,6 @@
 		<text x="40" y="546" class="read">
 			<tspan class="k">验证</tspan><tspan>：每个节点只看自己的祖先 → 活下来的 3 个节点排成一个 batch，一次前向全验完，取最长的一条</tspan>
 		</text>
-		<text x="40" y="568" class="read">
-			{#if isE3}
-				<tspan class="k">和 EAGLE-2 比</tspan><tspan>：树是同款；EAGLE-3 换了「头里怎么算」——直接出 token、多层特征融合，打分更准，所以树敢更深（6 → 8），接受率也更高</tspan>
-			{:else}
-				<tspan class="k">和链式比</tspan><tspan>：EAGLE 一条链走到黑，错了整条作废；树每步多押一个候选、当场砍掉没希望的，赢家才继续往下长</tspan>
-			{/if}
-		</text>
 	</g>
 
 	<!-- 口径备注 -->
@@ -498,6 +550,7 @@
 			<text x={slotCX(i + 1)} y={STRIP_Y + 28} class="slot-t">{w}</text>
 		</g>
 	{/each}
+
 </svg>
 
 <style>
@@ -628,6 +681,34 @@
 		stroke: #cbd5e1;
 		stroke-width: 1.3;
 		fill: none;
+	}
+	.feed {
+		stroke: #d97706;
+		stroke-width: 1.7;
+		fill: none;
+	}
+	.feed-ghost {
+		stroke: #fde7c3;
+		stroke-width: 1.2;
+		fill: none;
+		stroke-dasharray: 4 4;
+	}
+	.feed-halo {
+		fill: #d97706;
+		opacity: 0.16;
+	}
+	.feed-dot {
+		fill: #d97706;
+	}
+	.feed-t {
+		font-size: 9.5px;
+		font-weight: 700;
+		fill: #b45309;
+	}
+	.feed-hd {
+		font-size: 8.5px;
+		fill: #93a4bf;
+		text-anchor: middle;
 	}
 	.hlink {
 		stroke: #2563eb;
