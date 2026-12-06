@@ -132,43 +132,20 @@ import {
 } from '../src/lib/hw/chips';
 import { FIGURES, figuresFor } from '../src/lib/hw/sources';
 import {
-	T as MTP_T,
-	D as MTP_D,
-	SLOTS as MTP_SLOTS,
-	WORDS as MTP_WORDS,
-	MISS as MTP_MISS,
-	cellsOf,
-	outSlot,
-	lossRange,
-	POS as MTP_POS,
-	LOSS as MTP_LOSS,
-	LAMBDA as MTP_LAMBDA,
-	totalLoss,
-	predict,
-	isMiss,
-	sub,
-	sup
-} from '../src/lib/mtp/demo';
-import { PHASE_ORDER, buildMtpProgram, cursorAt as mtpCursorAt } from '../src/lib/mtp/program';
-import {
-	VW as MTP_VW,
-	VH as MTP_VH,
-	COL_X as MTP_COL_X,
-	COL_W as MTP_COL_W,
-	CX as MTP_CX,
-	R as MTP_ROW,
-	BOX_TOP as MTP_BOX_TOP,
-	BOX_H as MTP_BOX_H,
-	CE_Y as MTP_CE_Y,
-	FOOT_Y as MTP_FOOT_Y,
-	BAR as MTP_BAR,
-	DR as MTP_DR,
-	TF as MTP_TF,
-	VF as MTP_VF,
-	GAP_X as MTP_GAP_X,
-	LEFT_RMS_X as MTP_LEFT_RMS_X,
-	hLink as mtpHLink,
-	overlap
+	IX,
+	IW,
+	ICX,
+	IK,
+	VW,
+	DR,
+	R,
+	BOX_TOP,
+	BOX_H,
+	IGAP_X,
+	ILEFT_RMS_X,
+	hLinkI,
+	feedPathI,
+	VF
 } from '../src/lib/mtp/cols';
 import {
 	PROMPT as INFER_PROMPT,
@@ -184,12 +161,16 @@ import {
 	fromDraft as inferFromDraft,
 	acceptedOf as inferAccepted
 } from '../src/lib/mtp/inferDemo';
-import { INFER_ORDER, buildInferProgram, activeForward } from '../src/lib/mtp/inferProgram';
+import { INFER_ORDER } from '../src/lib/mtp/inferProgram';
 import {
-	SAMPLE as MTP_SAMPLE,
-	buildTrainDrills,
-	buildInferDrills
-} from '../src/lib/mtp/flow';
+	RUNGS,
+	RUNGS_BY_ID,
+	SEGS,
+	REAL,
+	buildLineageProgram,
+	buildCompareProgram,
+	type RungId
+} from '../src/lib/mtp/lineage';
 
 
 function assert(cond: unknown, msg: string) {
@@ -6057,250 +6038,171 @@ for (const model of DIFFUSION_MODELS) {
 }
 
 
-console.log('\n[投机解码：MTP 演示数据]');
+console.log('\n[投机解码：七站谱系]');
 {
-	assert(MTP_T === 7 && MTP_D === 2, '演示序列取 T=7、D=2（论文 Figure 3 的示意深度）');
-	assert(MTP_SLOTS === MTP_T + 1, '槽位 = T + 1：最后一个槽位是待预测的下一个词');
-	assert(MTP_WORDS.length >= MTP_SLOTS, '词表够覆盖所有槽位');
+	const ids = RUNGS.map((r) => r.id);
+	assert(RUNGS.length === 7, '谱系上七站：EAGLE / EAGLE-2 / MTP / EAGLE-3 / LLaDA2.1 / DFlash / DSpark');
+	assert(
+		ids.join(',') === 'eagle,eagle2,mtp,eagle3,llada,dflash,dspark',
+		`按论文时间排序：${ids.join(' → ')}`
+	);
+	// 按年比较：DSpark 只写「2026」（内部实现，没有确切月份）
+	const ys = RUNGS.map((r) => parseInt(r.year, 10));
+	assert(
+		ys.every((y, i) => i === 0 || y >= ys[i - 1]),
+		`年份不倒挂：${RUNGS.map((r) => r.year).join(' → ')}`
+	);
 
-	// 深度 k 的第 i 格 → 槽位 i+k+1
-	let ok = true;
-	for (const k of [0, 1, 2]) {
-		for (let i = 1; i <= cellsOf(k); i++) {
-			if (outSlot(k, i) !== i + k + 1) ok = false;
+	// 有论文的站必须给 arXiv 链接；DSpark 是内部实现，没有公开论文
+	for (const r of RUNGS) {
+		assert(
+			r.paper ? /^https:\/\/arxiv\.org\/abs\/\d{4}\.\d{4,5}$/.test(r.paper) : r.id === 'dspark',
+			`${r.short}：论文${r.paper ? '链接可点（' + r.paperName + '）' : '——内部实现，不给链接'}`
+		);
+	}
+
+	// 每站四段：输入 → 起草 → 验证 → 账；时间轴首尾相接
+	for (const r of RUNGS) {
+		assert(
+			r.phases.map((p) => p.id).join(',') === 'in,draft,verify,gain',
+			`${r.short}：四段顺序是 输入 → 起草 → 验证 → 账`
+		);
+		let t = 0;
+		for (const p of r.phases) {
+			assert(p.startMs === t, `${r.short}·${p.id}：起点接上一段（${t}ms）`);
+			assert(p.durationMs >= 2000 && p.durationMs <= 6000, `${r.short}·${p.id}：时长 ${p.durationMs}ms 落在 2–6s`);
+			t += p.durationMs;
 		}
+		const prog = buildLineageProgram(r);
+		assert(prog.totalMs === t && prog.phases === r.phases, `${r.short}：总时长 = 四段之和（${t}ms）`);
+		assert(r.facts.length === 3, `${r.short}：右卡三条要点`);
+		assert(
+			[r.tDraft, r.tOnce, r.tDep, r.tLand, r.tSpeed].every((x) => x.trim().length > 0),
+			`${r.short}：演化矩阵五格都填了`
+		);
+		assert(
+			REAL[r.id].length > 40 && REAL[r.id].includes('真实'),
+			`${r.short}：真实值那行同时给了「图里画的」和「真实的」`
+		);
 	}
-	assert(ok, '落点公式 outSlot(k,i) = i+k+1：每个预测都往右错 k+1 位');
 
+	// 形态与段数必须对得上
+	assert(SEGS.eagle.d === SEGS.eagle.gamma, 'EAGLE：γ 个草稿 = γ 段起草（串行链）');
+	assert(SEGS.eagle2.b === 3 && SEGS.eagle2.gamma === 4, 'EAGLE-2：树 4 个节点只有 3 层，verify 递交 3 批');
+	assert(SEGS.mtp.d === 4 && SEGS.mtp.gamma === 3, 'MTP：一轮 4 段（主模型 + 3 次连跑），真正要验的草稿 3 个');
+	assert(SEGS.llada.v === 0 && SEGS.llada.b === 0, 'LLaDA2.1 没有 target 验证（本体自己就是生成者）');
+	assert(SEGS.dflash.d === 1 && SEGS.dspark.d === 1, 'DFlash / DSpark 起草只有一段（一次前向铺整块）');
 	assert(
-		cellsOf(0) === MTP_T && cellsOf(1) === MTP_T - 1 && cellsOf(2) === MTP_T - 2,
-		'深度 k 只能算 T−k 格（再往后没有 t_{i+k} 可读）'
+		new Set(RUNGS.map((r) => SEGS[r.id].d)).size === 3,
+		'七站的起草段数分成三档：串行 4 段 / 扩散 6 段 / 整块 1 段'
 	);
-
-	// 每个深度的最后一格都指向同一个槽位 T+1
 	assert(
-		[0, 1, 2].every((k) => outSlot(k, cellsOf(k)) === MTP_T + 1),
-		'每个深度的最后一格都落在槽位 T+1'
+		Object.keys(SEGS).length === RUNGS.length && Object.keys(REAL).length === RUNGS.length,
+		'对照表与真实值表覆盖每一站（不多不少）'
 	);
-
-	// 损失区间：eq.24 的 2+k .. T+1，且格数与 cellsOf 一致
-	ok = true;
-	for (const k of [0, 1, 2]) {
-		const [a, b] = lossRange(k);
-		if (a !== 2 + k || b !== MTP_T + 1) ok = false;
-		if (b - a + 1 !== cellsOf(k)) ok = false;
+	for (const r of RUNGS) {
+		assert(RUNGS_BY_ID[r.id] === r, `${r.short}：RUNGS_BY_ID 指回同一条`);
+		assert(r.mode !== 'tree' || SEGS[r.id].b < SEGS[r.id].gamma, `${r.short}：树按层递交，批数少于节点数`);
 	}
-	assert(ok, '损失覆盖槽位 2+k..T+1，且样本数恰好等于该深度的格数');
-	assert(
-		lossRange(0)[1] - lossRange(0)[0] > lossRange(2)[1] - lossRange(2)[0],
-		'深度越深，损失覆盖的槽位越短（监督信号越靠前越少）'
-	);
-
-	// 预测词：除了一次故意画出的错，其余都与真值一致
-	ok = true;
-	let misses = 0;
-	for (const k of [0, 1, 2]) {
-		for (let i = 1; i <= cellsOf(k); i++) {
-			if (isMiss(k, i)) {
-				misses++;
-				if (predict(k, i) === MTP_WORDS[outSlot(k, i) - 1]) ok = false;
-			} else if (predict(k, i) !== MTP_WORDS[outSlot(k, i) - 1]) ok = false;
-		}
-	}
-	assert(misses === 1 && ok, '除标出的那一次猜错外，每个 chip 都显示它落点上的真值');
-
-	// 训练视图固定看的那一格：三个深度分别预测最后三个槽位
-	assert(
-		MTP_POS >= 1 && MTP_POS <= cellsOf(2),
-		`固定位置 i=${MTP_POS} 落在最深那层能算的范围里（i ≤ T−2）`
-	);
-	assert(
-		[0, 1, 2].every((k) => outSlot(k, MTP_POS) === MTP_POS + k + 1) &&
-			outSlot(2, MTP_POS) === MTP_T + 1,
-		'三个深度在同一位置分别预测槽位 i+1 / i+2 / i+3，最后一个正好是 T+1'
-	);
-	assert(
-		isMiss(2, MTP_POS) &&
-			MTP_MISS.k === 2 &&
-			MTP_MISS.slot === MTP_POS + 3 &&
-			predict(2, MTP_POS) === MTP_MISS.word,
-		`猜错画在最深的一层（k=${MTP_MISS.k}、槽位 ${MTP_MISS.slot}）`
-	);
-
-	// 损失示意值：越深越大，总损失 = L_main + (λ/D)Σ
-	assert(
-		MTP_LOSS.mtp2 > MTP_LOSS.mtp1 && MTP_LOSS.mtp1 > MTP_LOSS.main && MTP_LOSS.main > 0,
-		'示意 CE 随深度递增（越深越远越难），猜错那一层最大'
-	);
-	const expectTotal = MTP_LOSS.main + (MTP_LAMBDA / MTP_D) * (MTP_LOSS.mtp1 + MTP_LOSS.mtp2);
-	assert(
-		Math.abs(totalLoss() - expectTotal) < 1e-9 && totalLoss() > MTP_LOSS.main,
-		'L = L_main + (λ/D)(L¹+L²)：MTP 项把总损失推高'
-	);
-
-	// 下标工具：SVG 里全靠它写 h⁰ / t₁
-	assert(sub(1) === '₁' && sub(12) === '₁₂' && sup(0) === '⁰' && sup(2) === '²', '上下标工具：多位数也能拼');
 }
 
-console.log('\n[投机解码：训练时间轴]');
+console.log('\n[投机解码：对照视图时间轴]');
 {
-	const prog = buildMtpProgram();
-	const ids = prog.phases.map((p) => p.id);
+	const prog = buildCompareProgram();
 	assert(
-		prog.phases.length === 7,
-		'一共 7 个阶段（三列 → 固定位置 → 主模型 → MTP-1 → MTP-2 → 损失 → 推理）'
+		prog.phases.map((p) => p.id).join(',') === 'timeline,matrix,verdict',
+		'对照视图三段：时间轨 → 注意力矩阵 → 读法'
 	);
-	assert(ids.join(',') === PHASE_ORDER.join(','), '阶段顺序与 PHASE_ORDER 一致（播放条按它算进度）');
-	assert(
-		ids[0] === 'intro' && ids.includes('pos') && ids.at(-1) === 'infer',
-		'首尾是「三列」与「推理可丢弃」，中间有一个专门讲位置的阶段'
-	);
-
-	let mono = true;
-	let minDur = Infinity;
-	for (let n = 0; n < prog.phases.length; n++) {
-		const p = prog.phases[n];
-		minDur = Math.min(minDur, p.durationMs);
-		if (n === 0 && p.startMs !== 0) mono = false;
-		if (n > 0 && p.startMs !== prog.phases[n - 1].startMs + prog.phases[n - 1].durationMs) mono = false;
-		if (!p.title || !p.hint || p.formula.length === 0 || p.detail.length === 0) mono = false;
-	}
-	assert(mono, '每个阶段都有标题/提示/公式/叙述，且 startMs 首尾相接');
-	assert(minDur >= 2000, `没有短到看不见的阶段（最短 ${minDur}ms）`);
-	const last = prog.phases[prog.phases.length - 1];
-	assert(prog.totalMs === last.startMs + last.durationMs, 'totalMs = 最后一阶段的终点');
-	assert(prog.totalMs <= 16000, `训练整段不超过 16 秒（现在 ${prog.totalMs}ms）：每段自己在内部长出来，不靠拖时长`);
-
-	// cursorAt：每个阶段的中点必须落回自己
-	let cursorOk = true;
-	for (const p of prog.phases) {
-		const c = mtpCursorAt(prog.phases, p.startMs + p.durationMs / 2);
-		if (c.phase.id !== p.id) cursorOk = false;
-		if (Math.abs(c.progress - 0.5) > 1e-6) cursorOk = false;
-	}
-	assert(cursorOk, 'cursorAt：每个阶段中点都落回自己、进度 0.5');
-	assert(
-		mtpCursorAt(prog.phases, 0).phase.id === 'intro' &&
-			mtpCursorAt(prog.phases, prog.totalMs + 5000).phase.id === 'infer' &&
-			mtpCursorAt(prog.phases, -100).phase.id === 'intro',
-		'cursorAt 越界不炸：负时间夹到 0、超时夹到最后一阶段'
-	);
+	assert(prog.totalMs === 4600 + 5200 + 3600, `三段合计 ${prog.totalMs}ms（13.4s）`);
+	const last = prog.phases.at(-1)!;
+	assert(last.startMs + last.durationMs === prog.totalMs, '进度条末端 = 总时长');
+	assert(prog.phases.every((p) => p.detail.length >= 2), '三段都给了两条读图说明');
 }
 
-console.log('\n[投机解码：训练图几何]');
+console.log('\n[投机解码：起草图几何]');
 {
-	type Box = { x: number; y: number; w: number; h: number };
-	const box = (col: number, row: { y: number; h: number; w: number }, w?: number): Box => {
-		const width = w ?? row.w;
-		return { x: MTP_CX[col] - width / 2, y: row.y, w: width, h: row.h };
-	};
-	const rect = (x: number, y: number, w: number, h: number): Box => ({ x, y, w, h });
-
-	// 三列：装得下、留出空档
+	const cols = IX.length;
+	assert(cols === 4, '起草图四列：主模型 + 起草 1/2/3');
+	assert(IX[0] === 30 && IX[3] + IW === VW - 30, `四列左右各留 30（${IW} × 4 + 44 × 3 = ${IX[3] + IW - 30}）`);
 	assert(
-		MTP_COL_X[0] >= 0 && MTP_COL_X[2] + MTP_COL_W <= MTP_VW,
-		'三列都装得进画布（左右各留一点边）'
+		IX.every((x, i) => i === 0 || x - (IX[i - 1] + IW) === 44),
+		'列间距一律 44px（h 折线的竖段走在里面）'
 	);
-	let gaps = true;
-	for (let i = 1; i < 3; i++) {
-		const gap = MTP_COL_X[i] - (MTP_COL_X[i - 1] + MTP_COL_W);
-		if (gap < 40) gaps = false;
-		if (!(MTP_GAP_X(i) > MTP_COL_X[i - 1] + MTP_COL_W && MTP_GAP_X(i) < MTP_COL_X[i])) gaps = false;
-	}
-	assert(gaps, '列间留出 ≥40px 空档，h 折线的竖段正好走在里面');
+	assert(ICX.every((x, i) => x === IX[i] + IW / 2), '列中心线与列左边对得上');
+	assert(IK.length === cols, '每列一种颜色（主模型 + 三个起草头）');
 
-	// 每列的行：自上而下不重叠、都在容器里
-	let rowsOk = true;
-	for (const col of [0, 1, 2]) {
-		const list: Box[] =
-			col === 0
-				? [
-						box(0, MTP_ROW.chip),
-						box(0, MTP_ROW.head),
-						box(0, MTP_ROW.hpill),
-						box(0, MTP_ROW.trunk),
-						box(0, MTP_ROW.emb),
-						box(0, MTP_ROW.tok)
-					]
-				: [
-						box(col, MTP_ROW.chip),
-						box(col, MTP_ROW.head),
-						box(col, MTP_ROW.trm),
-						box(col, MTP_ROW.mk),
-						box(col, MTP_ROW.cat),
-						box(col, MTP_ROW.rms, MTP_ROW.rms.w),
-						box(col, MTP_ROW.rms, MTP_ROW.rms.w),
-						box(col, MTP_ROW.emb),
-						box(col, MTP_ROW.tok)
-					];
-		for (let n = 0; n < list.length; n++) {
-			const b = list[n];
-			// 行序：每行的底边不越过下一行的顶边（RMSNorm 那一行是两个并排的框，特殊处理）
-			if (n + 1 < list.length) {
-				const next = list[n + 1];
-				const sameRow = MTP_ROW.rms.y === next.y;
-				if (!sameRow && b.y + b.h > next.y) rowsOk = false;
-			}
-			if (b.x < MTP_COL_X[col] || b.x + b.w > MTP_COL_X[col] + MTP_COL_W) rowsOk = false;
-			if (b.y < MTP_BOX_TOP || b.y + b.h > MTP_BOX_TOP + MTP_BOX_H) rowsOk = false;
+	// 主模型列没有 mk / trm / cat / rms；起草列没有 trunk
+	const MAIN = ['chip', 'head', 'hpill', 'trunk', 'emb', 'tok'] as const;
+	const DRAFT = ['chip', 'head', 'trm', 'mk', 'cat', 'rms', 'emb', 'tok'] as const;
+	for (let k = 0; k < cols; k++) {
+		const rows = (k === 0 ? MAIN : DRAFT).map((key) => ({ key: key as string, ...R[key] }));
+		for (const r of rows) assert(r.w <= IW, `列 ${k}「${r.key}」宽 ${r.w} ≤ 列宽 ${IW}`);
+		const byY = [...rows].sort((a, b) => a.y - b.y);
+		for (let i = 1; i < byY.length; i++) {
+			assert(
+				byY[i].y >= byY[i - 1].y + byY[i - 1].h,
+				`列 ${k}：「${byY[i - 1].key}」与「${byY[i].key}」上下不压`
+			);
+		}
+		for (const r of rows) {
+			if (r.key === 'tok') continue;
+			assert(
+				r.y >= BOX_TOP && r.y + r.h <= BOX_TOP + BOX_H,
+				`列 ${k}「${r.key}」（y ${r.y}–${r.y + r.h}）在列框 ${BOX_TOP}–${BOX_TOP + BOX_H} 里`
+			);
 		}
 	}
-	assert(rowsOk, '每列的行自上而下不重叠，且都框在列容器里');
 
-	// 两个 RMSNorm 并排、不重叠
-	const rmsL = box(1, MTP_ROW.rms, MTP_ROW.rms.w);
-	const rmsR = rect(MTP_CX[1] + MTP_ROW.rms.gap / 2, MTP_ROW.rms.y, MTP_ROW.rms.w, MTP_ROW.rms.h);
-	const rmsLx = MTP_CX[1] - MTP_ROW.rms.gap / 2 - MTP_ROW.rms.w;
-	assert(
-		!overlap(rect(rmsLx, MTP_ROW.rms.y, MTP_ROW.rms.w, MTP_ROW.rms.h), rmsR) &&
-			Math.abs(MTP_LEFT_RMS_X(1) - rmsLx) < 1e-9,
-		'两个 RMSNorm 并排不重叠；h 折线落点就是左那个的左边缘'
-	);
+	// h 折线：竖段走在列间空档里，落点正是左 RMSNorm 的左缘
+	for (let k = 1; k < cols; k++) {
+		const gx = IGAP_X(k);
+		assert(gx > IX[k - 1] + IW && gx < IX[k], `第 ${k} 列 h 折线的竖段落在列间缝（x=${gx}）`);
+		const midY = R.rms.y + R.rms.h / 2;
+		const link = hLinkI(ICX[0], R.hpill.y + R.hpill.h / 2, k);
+		assert(
+			link.d.includes(`H${gx} V${midY} H${ILEFT_RMS_X(k)}`),
+			`第 ${k} 列 h 折线：横 → 竖 → 横，竖段对齐 RMSNorm 中线`
+		);
+		assert(
+			Math.abs(ILEFT_RMS_X(k) - (ICX[k] - (R.rms.w + R.rms.gap) / 2 - R.rms.w / 2)) < 0.01,
+			`第 ${k} 列：落点就是左 RMSNorm 的左缘`
+		);
+	}
 
-	// CE 那一行夹在 chip 与 OutHead 之间
-	assert(
-		MTP_CE_Y > MTP_ROW.chip.y + MTP_ROW.chip.h && MTP_CE_Y < MTP_ROW.head.y,
-		'「真值 + CE」那行夹在预测 chip 底边与 OutHead 顶边之间'
-	);
+	// 词回灌：走廊夹在 token 底边与 token 带顶边之间，终点扎进下一列的 token 顶
+	const lane = 492;
+	const tokBottom = R.tok.y + R.tok.h;
+	assert(lane > tokBottom, `回灌走廊 y=${lane} 在 token 底边 ${tokBottom} 之下（不穿盒子）`);
+	for (let k = 0; k < cols - 1; k++) {
+		const fromX = ICX[k] + 20;
+		const p = feedPathI(fromX, k + 1, lane);
+		assert(p.d.startsWith(`M${fromX},`), `第 ${k} 列：回灌从 chip 底下出发`);
+		assert(p.d.endsWith(`V${tokBottom}`), `第 ${k} → ${k + 1}：回灌扎进下一列的 token 顶`);
+		assert(p.lane === lane, '每一段回灌都走同一条走廊');
+		assert(
+			!p.d.includes(`V${R.chip.y + R.chip.h + 4}`),
+			`第 ${k} 列：回灌不在 chip 下面横穿（从侧边绕）`
+		);
+	}
+	assert(DR.ih - lane >= 60, `画布高 ${DR.ih}：走廊下还留 ${DR.ih - lane}px 给底部 token 带`);
+	assert(DR.ih > BOX_TOP + BOX_H, '列框装得下');
+}
 
-	// h 折线：横段在空档里、竖段落在 RMSNorm 中线，且不穿本列任何盒子
-	const link = mtpHLink(MTP_CX[0] + MTP_ROW.hpill.w / 2, MTP_ROW.hpill.y + MTP_ROW.hpill.h / 2, 1);
-	const nums = link.d.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+console.log('\n[投机解码：验证图几何]');
+{
+	const lanes = INFER_ROUNDS[0].drafts.length;
+	const lastBottom = VF.laneY0 + (lanes - 1) * VF.laneGap + VF.stripH;
+	assert(lanes >= 3, `verify 图 ${lanes} 个 batch（每个比上一个大一个 token）`);
+	assert(lastBottom <= VF.noteY - 12, `第 ${lanes} 条 batch 底边 ${lastBottom}，给底部说明留出空隙`);
+	assert(VF.noteY2 + 16 <= VF.ih, `两行说明在画布内（${VF.noteY2 + 16} ≤ ${VF.ih}）`);
+	const cellRight = VF.cellX0 + (lanes - 1) * (VF.cellW + VF.cellGap) + VF.cellW;
+	assert(cellRight <= VF.verdictX - 8, `格子右缘 ${cellRight} 不压右侧结论列（${VF.verdictX}）`);
+	assert(VF.cellX0 > VF.labelX + 20, '行标签与格子不重叠');
 	assert(
-		nums.length === 5 && /^M[\d.-]+,[\d.-]+ H[\d.-]+ V[\d.-]+ H[\d.-]+$/.test(link.d),
-		'h 折线是「横 → 竖 → 横」三段（M/H/V/H）'
+		VF.tokY + VF.tokH <= VF.stripH && VF.roleY + 6 <= VF.stripH,
+		`容器高 ${VF.stripH}：token 行（底 ${VF.tokY + VF.tokH}）与角色行（底 ${VF.roleY + 6}）都在里面`
 	);
-	const [x1, y1, x2, y2, x3] = nums;
-	assert(
-		Math.abs(x1 - (MTP_CX[0] + MTP_ROW.hpill.w / 2)) < 1e-9 &&
-			Math.abs(y1 - (MTP_ROW.hpill.y + MTP_ROW.hpill.h / 2)) < 1e-9,
-		'h 折线从主模型那列的 h 框右缘出发'
-	);
-	assert(
-		Math.abs(x2 - MTP_GAP_X(1)) < 1e-9 && Math.abs(y2 - (MTP_ROW.rms.y + MTP_ROW.rms.h / 2)) < 1e-9,
-		'h 折线的竖段走在列间空档里，停在 RMSNorm 的中线高度'
-	);
-	assert(
-		Math.abs(x3 - MTP_LEFT_RMS_X(1)) < 1e-9 && x3 > MTP_COL_X[1],
-		'h 折线最后一段横进第二列，落在左 RMSNorm 的左边缘'
-	);
-	// 竖段 x 不落在任何列容器的横向范围内（否则会穿框）
-	assert(
-		[0, 1, 2].every((i) => !(x2 > MTP_COL_X[i] && x2 < MTP_COL_X[i] + MTP_COL_W)),
-		'h 折线的竖段不在任何列的容器内部'
-	);
-
-	// 输入 token、脚注、底部通栏三级排开，不互相压
-	const tokBottom = MTP_ROW.tok.y + MTP_ROW.tok.h;
-	assert(
-		tokBottom < MTP_FOOT_Y && MTP_FOOT_Y + 15 < MTP_BAR.y && MTP_BAR.y + MTP_BAR.h < MTP_VH,
-		'token 框 → 位置脚注 → 底部通栏，自上而下互不重叠且在画布内'
-	);
-	assert(MTP_VH === 660, '训练视图画布高 660（推理图因为多一段 verify 动画而更高，切视图时高度会变）');
-	assert(
-		MTP_BAR.x >= 0 && MTP_BAR.x + MTP_BAR.w <= MTP_VW,
-		'底部通栏不越出画布左右'
-	);
+	assert(VF.stripW >= VF.cellX0 - 110 + (lanes - 1) * (VF.cellW + VF.cellGap) + VF.cellW, '容器宽容得下最多那一行的格子');
 }
 
 console.log('\n[投机解码：推理演示数据]');
@@ -6309,10 +6211,10 @@ console.log('\n[投机解码：推理演示数据]');
 	assert(inferTokenAt(1) === INFER_PROMPT[0] && inferTokenAt(INFER_SLOTS) === INFER_GENERATED.at(-1), 'tokenAt 覆盖首尾');
 	assert(inferTokenAt(0) === null && inferTokenAt(INFER_SLOTS + 1) === null, 'tokenAt 越界返回 null');
 
-	// 每一轮：1 个主模型 token + 2 个草稿，落地数 = 1 + 通过数
+	// 每一轮：1 个主模型 token + 3 个草稿，落地数 = 1 + 通过数
 	assert(
-		INFER_ROUNDS.every((r) => r.drafts.length === 2 && r.verdicts.length === 2 && r.mainAt.length === 2),
-		'每一轮都是「1 个主模型 token + 2 个草稿 + 2 个判决」'
+		INFER_ROUNDS.every((r) => r.drafts.length === 3 && r.verdicts.length === 3 && r.mainAt.length === 3),
+		'每一轮都是「1 个主模型 token + 3 个草稿 + 3 个判决」'
 	);
 	assert(
 		INFER_ROUNDS.every((r) => r.commits === 1 + inferAccepted(r)),
@@ -6324,18 +6226,18 @@ console.log('\n[投机解码：推理演示数据]');
 	for (let n = 1; n < INFER_ROUNDS.length; n++) {
 		const prev = INFER_ROUNDS[n - 1];
 		const lastLanded = prev.commits === 1 ? prev.main : prev.drafts[prev.commits - 2];
-		if (prev.commits === 3) {
-			// 两个草稿都过：最后落地的是第二个草稿
-			if (INFER_ROUNDS[n].input !== prev.drafts[1]) chainOk = false;
+		if (prev.commits === 4) {
+			// 三个草稿都过：最后落地的是第三个草稿
+			if (INFER_ROUNDS[n].input !== prev.drafts[2]) chainOk = false;
 		} else if (INFER_ROUNDS[n].input !== lastLanded) chainOk = false;
 	}
 	assert(chainOk, '下一轮读进去的就是上一轮最后落地的那一格（free-running 的链不断）');
 
-	// 演示的两次判决：第 1 轮第二个草稿被拒，第 2 轮全过
+	// 演示的判决：第 1 轮第 2、3 个草稿被拒，第 2 轮三个全过
 	assert(
-		INFER_ROUNDS[0].verdicts.join(',') === 'accept,reject' &&
-			INFER_ROUNDS[1].verdicts.join(',') === 'accept,accept',
-		'第 1 轮「第一个过、第二个不过」，第 2 轮两个都过（正好把截断和全中都比一遍）'
+		INFER_ROUNDS[0].verdicts.join(',') === 'accept,reject,reject' &&
+			INFER_ROUNDS[1].verdicts.join(',') === 'accept,accept,accept',
+		'第 1 轮「第一个过、后两个不过」，第 2 轮三个都过（正好把截断和全中都比一遍）'
 	);
 	assert(
 		INFER_ROUNDS[0].drafts[1] !== INFER_ROUNDS[0].mainAt[1],
@@ -6346,11 +6248,11 @@ console.log('\n[投机解码：推理演示数据]');
 		'被拒的草稿没有进最终序列（第 8 格是主模型自己采的「，」）'
 	);
 
-	assert(TOTAL_FORWARDS === 2 && TOTAL_TOKENS === 5, `账对得上：${TOTAL_FORWARDS} 次前向 / ${TOTAL_TOKENS} 个 token`);
-	assert(TOTAL_TOKENS / TOTAL_FORWARDS === 2.5, '演示加速比 2.5×（4 个草稿里 3 个被接受）');
+	assert(TOTAL_FORWARDS === 2 && TOTAL_TOKENS === 6, `账对得上：${TOTAL_FORWARDS} 次前向 / ${TOTAL_TOKENS} 个 token`);
+	assert(TOTAL_TOKENS / TOTAL_FORWARDS === 3, '演示加速比 3.0×（6 个草稿里 4 个被接受）');
 	assert(
-		INFER_ROUNDS.reduce((s, r) => s + r.verdicts.filter((v) => v === 'accept').length, 0) === 3,
-		'4 个草稿中 3 个被接受'
+		INFER_ROUNDS.reduce((s, r) => s + r.verdicts.filter((v) => v === 'accept').length, 0) === 4,
+		'6 个草稿中 4 个被接受'
 	);
 
 	// 帧表：可见槽位单调不减，草稿最多两个、都落在真实槽位上
@@ -6359,7 +6261,7 @@ console.log('\n[投机解码：推理演示数据]');
 	for (const f of INFER_FRAMES) {
 		if (f.visible < last || f.visible > INFER_SLOTS) frameOk = false;
 		last = f.visible;
-		if (f.ghosts.length > 2) frameOk = false;
+		if (f.ghosts.length > 3) frameOk = false;
 		for (const g of f.ghosts) {
 			if (g.slot < 1 || g.slot > INFER_SLOTS) frameOk = false;
 			// 通过的草稿必须等于真值；被拒的那个必须不等于真值
@@ -6367,14 +6269,14 @@ console.log('\n[投机解码：推理演示数据]');
 			if (g.state === 'bad' && inferTokenAt(g.slot) === g.word) frameOk = false;
 		}
 	}
-	assert(frameOk, '帧表：可见槽位只增不减，草稿最多两个且都落在真实槽位上');
+	assert(frameOk, '帧表：可见槽位只增不减，草稿最多三个且都落在真实槽位上');
 	assert(
 		INFER_FRAMES.some((f) => f.ghosts.some((g) => g.state === 'bad')),
-		'帧表里画了「第二个草稿被拒」那一刻（截断就发生在这里）'
+		'帧表里画了「第 2 个草稿被拒」那一刻（截断就发生在这里）'
 	);
 	assert(
 		INFER_ROUNDS.some((r) => r.verdicts.every((v) => v === 'accept')),
-		'后一轮两个草稿都通过（第 4 阶段讲「全中时一次落 3 个」）'
+		'后一轮三个草稿都通过（第 6 阶段讲「全中时一次落 4 个」）'
 	);
 
 	// 点亮顺序
@@ -6394,282 +6296,13 @@ console.log('\n[投机解码：推理演示数据]');
 	const acceptedWords = INFER_ROUNDS.flatMap((r) =>
 		r.drafts.filter((_, i) => r.verdicts[i] === 'accept')
 	);
-	assert(drafted.length === 3 && drafted.join(',') === '7,9,10', '只有被接受的 3 个草稿那几格带「来自草稿」角标');
+	assert(drafted.length === 4 && drafted.join(',') === '7,9,10,11', '只有被接受的 4 个草稿那几格带「来自草稿」角标');
 	assert(
 		drafted.every((j) => acceptedWords.includes(inferTokenAt(j)!)),
 		'带角标的格子都对应某个被接受过的草稿'
 	);
 }
 
-console.log('\n[投机解码：推理时间轴]');
-{
-	const prog = buildInferProgram();
-	assert(prog.phases.length === 7, '推理视图 7 个阶段（链 → 前向 → target → verify → 落 → 再一轮 → 账）');
-	assert(
-		prog.phases.map((p) => p.id).join(',') === INFER_ORDER.join(','),
-		'阶段顺序与 INFER_ORDER 一致'
-	);
-	assert(
-		INFER_ORDER.join(',') === 'prefix,fwd1,target,verify,commit,fwd2,speedup',
-		'target（只算）与 verify（只比）各占一段动画，落地再单独一段：三件事三块'
-	);
-	const tPh = prog.phases.find((p) => p.id === 'target');
-	const vPh = prog.phases.find((p) => p.id === 'verify');
-	assert(!!tPh && tPh.durationMs >= 2000, '「target」这一段够长，三个位置能逐个看清');
-	assert(
-		!!tPh && `${tPh.hint}${tPh.detail.join('')}`.includes('只'),
-		'「target」这一段明说了它只算不比'
-	);
-	assert(!!vPh && vPh.durationMs >= 2000, '「verify」这一段够长，逐位置比对能一格格看完');
-	assert(
-		!!vPh && `${vPh.hint}${vPh.detail.join('')}`.includes('不白'),
-		'「verify」这一段明说了被拒那格不白算（bonus）'
-	);
-	let contiguous = true;
-	for (let n = 1; n < prog.phases.length; n++) {
-		const a = prog.phases[n - 1];
-		const b = prog.phases[n];
-		if (a.startMs + a.durationMs !== b.startMs) contiguous = false;
-	}
-	assert(contiguous, 'startMs 首尾相接');
-	assert(
-		prog.phases.every((p) => p.title && p.hint && p.detail.length > 0 && p.formula.length > 0),
-		'每个阶段都有标题 / 提示 / 公式 / 叙述'
-	);
-	assert(
-		prog.phases.every((p) => p.durationMs >= 2000),
-		'没有短到看不清的阶段（每段至少 2 秒；再短就来不及看清这一步在说什么）'
-	);
-	assert(prog.totalMs === prog.phases.at(-1)!.startMs + prog.phases.at(-1)!.durationMs, 'totalMs = 最后一阶段的终点');
-	assert(prog.totalMs < 17000, `推理视图比训练视图短（${prog.totalMs}ms < 17000ms）`);
-
-	// 与训练视图共用同一条播放器：cursorAt 要能读它
-	let cursorOk = true;
-	for (const p of prog.phases) {
-		const c = mtpCursorAt(prog.phases, p.startMs + p.durationMs / 2);
-		if (c.phase.id !== p.id) cursorOk = false;
-	}
-	assert(cursorOk, 'cursorAt 在推理时间轴上同样可用（共用一条播放条）');
-	assert(INFER_ROUND_AT.length === prog.phases.length, '每帧都能映射到一次前向');
-	assert(INFER_ROUND_AT.every((r) => r >= 0 && r < INFER_ROUNDS.length), '轮次下标落在 ROUNDS 范围内');
-	assert(
-		activeForward('prefix') === 0 &&
-			activeForward('target') === 0 &&
-			activeForward('verify') === 0 &&
-			activeForward('commit') === 0 &&
-			activeForward('fwd2') === 1,
-		'阶段 → 轮次下标一一对应（target / verify / 落都还属于第 1 轮）'
-	);
-}
-
-console.log('\n[投机解码：推理图几何]');
-{
-	// 三列并排：几何直接读 $lib/mtp/cols.ts（两张图共用一份）
-	const IW = MTP_VW;
-	const IH = MTP_DR.ih;
-	const COL_X = MTP_COL_X;
-	const COL_W = MTP_COL_W;
-	const BOX_TOP = MTP_BOX_TOP;
-	const BOX_H = MTP_BOX_H;
-	const R = MTP_ROW;
-	const LANE = 492;
-	const STRIP_Y = 520;
-	const STRIP_H = 40;
-	const SLOTW = 84;
-	const TOK_W = 76;
-	const X0 = 96;
-
-	assert(COL_X[2] + COL_W <= IW - 40, '三列装得下画布');
-	assert(COL_X[1] - (COL_X[0] + COL_W) > 20 && COL_X[2] - (COL_X[1] + COL_W) > 20, '列间留得出走线空档');
-
-	// 每一列：行自上而下不重叠，且都在列容器里
-	const mainRows = ['chip', 'head', 'hpill', 'trunk', 'emb', 'tok'];
-	const mtpRows = ['chip', 'head', 'trm', 'mk', 'cat', 'rms', 'emb', 'tok'];
-	let rowsOk = true;
-	for (const col of [0, 1, 2]) {
-		const rows = (col === 0 ? mainRows : mtpRows) as (keyof typeof R)[];
-		for (let i = 1; i < rows.length; i++) {
-			const a = R[rows[i - 1]];
-			const b = R[rows[i]];
-			if (a.y + a.h > b.y) rowsOk = false;
-		}
-		for (const name of rows) {
-			const r = R[name];
-			const left = COL_X[col] + COL_W / 2 - r.w / 2;
-			if (left < COL_X[col] + 4 || left + r.w > COL_X[col] + COL_W - 4) rowsOk = false;
-			if (r.y < BOX_TOP + 4 || r.y + r.h > BOX_TOP + BOX_H - 4) rowsOk = false;
-		}
-	}
-	assert(rowsOk, '三列各自的行自上而下排列、互不重叠、且都在列容器里');
-
-	// 两个 RMSNorm 左右并排，不重叠，且不越列
-	const rmsLeftL = COL_X[1] + COL_W / 2 - (R.rms.w + R.rms.gap) / 2 - R.rms.w / 2;
-	const rmsLeftR = COL_X[1] + COL_W / 2 - (R.rms.w + R.rms.gap) / 2 + R.rms.w / 2;
-	assert(
-		rmsLeftL >= COL_X[1] + 4 && rmsLeftR + R.rms.w <= COL_X[1] + COL_W - 4,
-		'两个 RMSNorm 并排在列内（左吃 h、右吃 Emb）'
-	);
-
-	// h 折线：竖段走在列间空档，横段落在左 RMSNorm 左侧
-	const cy1 = COL_X[1] + COL_W / 2;
-	const enterY = R.rms.y + R.rms.h / 2;
-	const drop1 = COL_X[1] - 30;
-	const drop2 = COL_X[2] - 30;
-	assert(drop1 > COL_X[0] + COL_W && drop1 < COL_X[1], 'h⁰ 的竖段走在第一、二列之间');
-	assert(drop2 > COL_X[1] + COL_W && drop2 < COL_X[2], 'h¹ 的竖段走在第二、三列之间');
-	assert(enterY > R.rms.y && enterY < R.rms.y + R.rms.h, 'h 折线从 RMSNorm 的中线高度接进左边缘');
-	assert(cy1 - (R.rms.w + R.rms.gap) / 2 - R.rms.w / 2 >= COL_X[1] + 4, 'h 的落点（左 RMSNorm 的左边缘）没有越过列左边界');
-
-	// token 回灌：走廊在 token 底与 strip 顶之间，横段不压任何列容器
-	assert(LANE > R.tok.y + R.tok.h && LANE < STRIP_Y, `回灌走廊 ${LANE} 夹在 token 底 ${R.tok.y + R.tok.h} 与带顶 ${STRIP_Y} 之间`);
-	assert(STRIP_Y > BOX_TOP + BOX_H, 'token 带在三列下方，不压列容器');
-	assert(STRIP_Y + STRIP_H + 24 <= IH, 'token 带下面还留得下槽位号');
-
-	// 回灌路径：竖段只走列间空档，横段只走列容器下方的走廊
-	const feedBad: string[] = [];
-	for (const to of [1, 2]) {
-		const guard = COL_X[to] - 20;
-		for (let col = 0; col < 3; col++) {
-			if (guard > COL_X[col] + 4 && guard < COL_X[col] + COL_W - 4) {
-				feedBad.push(`回灌竖段 x=${guard} 落进第 ${col} 列`);
-			}
-		}
-		const target = COL_X[to] + COL_W / 2;
-		if (!(target - 14 > guard)) feedBad.push('回灌横段反向');
-	}
-	assert(LANE > BOX_TOP + BOX_H, '回灌走廊整条都在列容器下方');
-	assert(feedBad.length === 0, `token 回灌的两段折线都绕开了列容器${feedBad.length ? '（' + feedBad.join('；') + '）' : ''}`);
-
-	// ── 三张图各有各的画布：起草 / target / verify 不共用一块 ─────────
-	const DR = MTP_DR;
-	const TF = MTP_TF;
-	const VF = MTP_VF;
-
-	assert(DR.ih > STRIP_Y + STRIP_H + 20, '① 起草图的画布到 token 带下面还有余量');
-	assert(IH === DR.ih, '① 起草图用自己的画布高（DR.ih），不是另外两张的');
-
-	// ② target：一条从左到右的链，token 与模型交替，末尾留账本
-	const tY = TF.rowY;
-	const tArr1 = TF.x0 + TF.tokW;
-	const tBox1 = tArr1 + TF.arrow;
-	const tArr2 = tBox1 + TF.boxW;
-	const tTok2 = tArr2 + TF.arrow;
-	const tArr3 = tTok2 + TF.tokW;
-	const tBox2 = tArr3 + TF.arrow;
-	const tArr4 = tBox2 + TF.boxW;
-	const tTok3 = tArr4 + TF.arrow;
-	assert(TF.arrow > 0 && TF.boxW > TF.tokW / 2, '② target 的链路：箭头与模型块都有正尺寸');
-	assert(tTok3 > TF.x0 && tTok3 + TF.tokW < TF.cntX - 12, '② 链路从左到右排开，末尾给右侧的账留出位置');
-	assert(TF.cntX + 70 <= TF.w - 20, '② 右侧「N 个 token / 几次前向」不出画布');
-	assert(tY > 40 && tY + TF.boxH + 20 < TF.noteY, '② 链路在顶部说明与底部说明之间，不与任何一行字相撞');
-	assert(TF.noteY < TF.noteY2 && TF.noteY2 + 14 <= TF.ih, '② 底部两句说明自上而下，且收在画布内');
-
-	// ③ verify：N 条 batch，每条比上一条多一格
-	const vStripL = 110;
-	const vStripR = vStripL + VF.stripW;
-	const vLastCell = VF.cellX0 + 2 * (VF.cellW + VF.cellGap) + VF.cellW;
-	assert(VF.cellX0 > vStripL + 10, '③ 第一格不贴 batch 容器的左边');
-	assert(vLastCell <= vStripR - 10, '③ 三格（最长的那个 batch）塞得进容器');
-	assert(VF.verdictX > vStripR, '③ 结论写在 batch 容器的右边，不压在 token 上');
-	assert(VF.verdictX + 250 <= VF.w - 20, '③ 结论不出画布右边界');
-	assert(VF.laneY0 + VF.laneGap + VF.stripH < VF.noteY, '③ 最后一条 batch 与底部说明之间留出缝');
-	assert(VF.noteY < VF.noteY2 && VF.noteY2 + 14 <= VF.ih, '③ 底部两句说明收在画布内');
-	assert(VF.roleY + 12 <= VF.stripH, '③ 每格的角色小字收在容器里');
-
-	// 三张图的画布互不相同、互不复用
-	assert(DR.ih !== TF.ih && TF.ih !== VF.ih && DR.ih !== VF.ih, '三张图的高度各是各的，没有共用一块画布');
-
-	// token 带等距
-	let evenGap = true;
-	let gap = 0;
-	for (let j = 2; j <= INFER_SLOTS; j++) {
-		const g = X0 + (j - 1) * SLOTW - (X0 + (j - 2) * SLOTW);
-		if (j === 2) gap = g;
-		else if (g !== gap) evenGap = false;
-	}
-	assert(evenGap && gap === SLOTW && SLOTW - TOK_W === 8, 'token 带等距（槽宽 84、块宽 76、缝 8）');
-	assert(X0 + (INFER_SLOTS - 1) * SLOTW + TOK_W <= IW - 40, `token 带装得下 ${INFER_SLOTS} 格`);
-}
-
-
-console.log('\n[投机解码：下钻动画与图上的数字对得上]');
-{
-	// ── 1. 图上的词/CE 与下钻里那几个真矩阵是同一份 ──────────────
-	const am = (v: number[]) => v.reduce((b, x, i) => (x > v[b] ? i : b), 0);
-	assert(
-		MTP_WORDS[am(MTP_SAMPLE.p0)] === predict(0, MTP_POS),
-		`主干在槽位 ${MTP_POS} 上真的指向「${MTP_WORDS[am(MTP_SAMPLE.p0)]}」（而不是图上写死的字）`
-	);
-	assert(
-		MTP_WORDS[am(MTP_SAMPLE.p1)] === predict(1, MTP_POS),
-		'MTP-1 的 argmax 与图上深度 1 的预测词一致'
-	);
-	assert(
-		MTP_WORDS[am(MTP_SAMPLE.p2)] === predict(2, MTP_POS),
-		'MTP-2 的 argmax 与图上深度 2 的预测词一致（就是那次「猜错」）'
-	);
-	assert(
-		am(MTP_SAMPLE.p2) !== MTP_WORDS.indexOf('。'),
-		'MTP-2 没猜中槽位 8 的真值「。」—— 这才是它 CE 最大的原因'
-	);
-	assert(
-		MTP_LOSS.main.toFixed(2) === MTP_SAMPLE.lossMain.toFixed(2) &&
-			MTP_LOSS.mtp1.toFixed(2) === MTP_SAMPLE.loss1.toFixed(2) &&
-			MTP_LOSS.mtp2.toFixed(2) === MTP_SAMPLE.loss2.toFixed(2),
-		'图上写的三个 CE = 下钻里 p(真值) 算出来的 CE（LOSS 由 flow.ts 派生，不再是人填的数字）'
-	);
-	assert(
-		MTP_WORDS[MTP_SAMPLE.draft1] === INFER_ROUNDS[0].drafts[0] &&
-			MTP_WORDS[MTP_SAMPLE.draft2] === INFER_ROUNDS[0].drafts[1],
-		`推理图第 1 轮的两个草稿（${INFER_ROUNDS[0].drafts.join('/')}）就是两个 MTP 头算出来的 argmax`
-	);
-	assert(
-		am(MTP_SAMPLE.pv[0]) === MTP_SAMPLE.draft1,
-		'验证矩阵第 1 行认可草稿 1（argmax 相同 ⇒ 接受）'
-	);
-	assert(am(MTP_SAMPLE.pv[1]) !== MTP_SAMPLE.draft2, '验证矩阵第 2 行不认可草稿 2（⇒ 截断）');
-
-	// ── 2. 两张图上的可点区域都能落到一段真实的下钻 ──────────────
-	const trainDrills = buildTrainDrills();
-	const inferDrills = buildInferDrills();
-	const WANT_TRAIN = ['trunk', 'mtp1', 'mtp2', 'loss'];
-	const WANT_INFER = ['draft', 'target', 'verify', 'commit'];
-	assert(
-		WANT_TRAIN.every((k) => k in trainDrills),
-		`训练图三个可点区域 + 底部通栏都有下钻：${WANT_TRAIN.join(' / ')}`
-	);
-	assert(
-		WANT_INFER.every((k) => k in inferDrills),
-		`推理图的可点区域都有下钻：${WANT_INFER.join(' / ')}`
-	);
-
-	for (const [tag, ds] of [
-		['训练', trainDrills],
-		['推理', inferDrills]
-	] as const) {
-		let stepsAll = 0;
-		for (const [key, d] of Object.entries(ds)) {
-			const where = `${tag}·${key}`;
-			assert(d.steps.length >= 3, `${where}：一段下钻至少 3 步（点开要能讲完一件事），实际 ${d.steps.length}`);
-			stepsAll += d.steps.length;
-			const ids = d.steps.map((s) => s.id);
-			assert(new Set(ids).size === ids.length, `${where}：步骤 id 不重复`);
-			const missingShort = ids.filter((id) => !d.shorts[id]);
-			assert(missingShort.length === 0, `${where}：每一步都有步骤条上的短标签（缺 ${missingShort.join(',')}）`);
-			const empty = d.steps.filter((s) => !s.tensors.length).map((s) => s.id);
-			assert(empty.length === 0, `${where}：每一步都有矩阵视图（缺 ${empty.join(',')}）`);
-
-			assertMatmulShapes(d.steps, where);
-			assertCellSizes(d.steps, where);
-			assertRefShapes(d.steps, where);
-			assertRealShapes(d.steps, where);
-			assertFormulas(d.steps, where);
-			assertRealArithmetic(d.steps, where);
-			assertNoDuplicateMatrices(d.steps, where);
-		}
-		assert(stepsAll >= 15, `${tag}侧下钻总步数 ${stepsAll} 步（够讲完整条链）`);
-	}
-}
 
 // ── 引擎对比板块：一张 poster（A/B/C 三张引擎卡 + 包含关系带）─────────────
 //

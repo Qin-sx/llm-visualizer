@@ -13,7 +13,27 @@
 	 * （少写、少改、稳）。一轮里只会用一个，不会 t1 用 S、t2 用 Q。
 	 * 所以这里把模式做成图上一个可以点的开关，改了它会同时改阈值和每一步的写入数。
 	 */
-	let { rung, phase, progress = 0 }: { rung: Rung; phase: MtpPhase; progress?: number } = $props();
+	let {
+		rung,
+		phase,
+		progress = 0,
+		onseek
+	}: {
+		rung: Rung;
+		phase: MtpPhase;
+		progress?: number;
+		/** 切换 S / Q 时把这一块倒回 t1 重放（模式是整轮设置，不能改写已经演过的历史） */
+		onseek?: (phaseId: string, r: number) => void;
+	} = $props();
+
+	/** 点了模式：换阈值，并且如果这一块已经演到一半，就倒回去重放 */
+	function setMode(next: 's' | 'q') {
+		if (next === mode) return;
+		mode = next;
+		// 演到一半（或已经演完）再切模式，会把这一块倒回 t1 重放，
+		// 免得已经落地的词被悄悄改写一遍
+		if (idx === 1 ? b > 0.03 : idx > 1) onseek?.('draft', 0);
+	}
 
 	const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
 	const ORDER = ['in', 'draft', 'verify', 'gain'];
@@ -243,16 +263,22 @@
 	<g style="opacity:{rev(0, 0.5)}">
 		<rect x={GATE.x} y={GATE.y} width={GATE.w} height={GATE.h} rx="10" class="gate" />
 		<text x={GATE.x + 14} y={GATE.y + 19} class="gate-h">置信度门 τ = {tau.toFixed(2)}</text>
-		<g role="button" tabindex="0" aria-label="切到 S 模式" onclick={() => (mode = 's')} onkeydown={(e) => e.key === 'Enter' && (mode = 's')}>
+		<g role="button" tabindex="0" aria-label="切到 S 模式" onclick={() => setMode('s')} onkeydown={(e) => e.key === 'Enter' && setMode('s')}>
 			<rect x={GATE.x + GATE.w - 96} y={GATE.y + 6} width="40" height="17" rx="8" class="chip" class:on={mode === 's'} />
 			<text x={GATE.x + GATE.w - 76} y={GATE.y + 18} class="chip-t" class:on={mode === 's'}>S</text>
 		</g>
-		<g role="button" tabindex="0" aria-label="切到 Q 模式" onclick={() => (mode = 'q')} onkeydown={(e) => e.key === 'Enter' && (mode = 'q')}>
+		<g role="button" tabindex="0" aria-label="切到 Q 模式" onclick={() => setMode('q')} onkeydown={(e) => e.key === 'Enter' && setMode('q')}>
 			<rect x={GATE.x + GATE.w - 50} y={GATE.y + 6} width="40" height="17" rx="8" class="chip" class:on={mode === 'q'} />
 			<text x={GATE.x + GATE.w - 30} y={GATE.y + 18} class="chip-t" class:on={mode === 'q'}>Q</text>
 		</g>
 		<path d={`M${gateX(0)},${GATE.y + 40} H${gateX(1)}`} class="gate-axis" />
 		<path d={`M${gateX(tau)},${GATE.y + 30} V${GATE.y + 50}`} class="gate-tau" />
+		<text x={GATE.x + 14} y={GATE.y + GATE.h + 15} class="gate-sub">
+			置信度每一步都重新估一次，标在格子上的是定稿值
+		</text>
+		<text x={GATE.x + 14} y={GATE.y + GATE.h + 29} class="gate-sub dim">
+			S / Q 是整轮开关 —— 切换会从 t1 重放这一块
+		</text>
 		{#each SLOTS as s, i (i)}
 			<circle
 				cx={gateX(s.conf)}
@@ -326,6 +352,7 @@
 			100B 版本实测：HumanEval+ 892 TPS，BigCodeBench 801，LiveCodeBench 663；T 步是训练出来的超参，不是「每步多写一个词」。
 		</text>
 	</g>
+
 </svg>
 
 <style>
@@ -539,6 +566,13 @@
 	}
 	.gate-dot.pass {
 		fill: #6366f1;
+	}
+	.gate-sub {
+		font-size: 8.5px;
+		fill: #64748b;
+	}
+	.gate-sub.dim {
+		fill: #94a3b8;
 	}
 	.card {
 		fill: #ffffff;

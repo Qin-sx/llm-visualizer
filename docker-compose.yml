@@ -34,6 +34,13 @@ services:
   # 开发服务器
   dev:
     <<: *node
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+      # .svelte-kit 里存的是「用哪份 node_modules 生成的路由表」：宿主机与容器
+      # 各有一份 pnpm 目录，混用会让 SSR 找不到模块（页面直接 500）。
+      # 这里给它单独一个卷，宿主机上的 sync / build 就影响不到容器。
+      - /app/.svelte-kit
     ports:
       # 映射与容器内的 --port 用**同一个变量**，否则两边一改就错开
       - '${PORT:-9000}:${PORT:-9000}'

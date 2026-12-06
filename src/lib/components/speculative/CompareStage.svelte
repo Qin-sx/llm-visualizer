@@ -120,7 +120,7 @@
 	const TAG: Record<RungId, string> = {
 		eagle: '共用 1 份 KV',
 		eagle2: '一次验多路',
-		mtp: '×3 套模型',
+		mtp: '预训练自带的头',
 		eagle3: '共用 1 份 KV',
 		llada: '重跑 T 次',
 		dflash: '1 次出整块',
@@ -130,7 +130,7 @@
 	const CAP: Record<RungId, string> = {
 		eagle: '因果链：一步只多一格',
 		eagle2: '树叉：只看祖先',
-		mtp: '链，但每段另一套 KV',
+		mtp: '链：第 k 个等第 k−1 个',
 		eagle3: '形状没变，特征更多层',
 		llada: '整块双向',
 		dflash: '块内全见',

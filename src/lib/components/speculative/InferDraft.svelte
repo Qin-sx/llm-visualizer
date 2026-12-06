@@ -96,6 +96,7 @@
 	// fwd1 是「一次前向拿 1 个真 token + 3 个草稿」的那一段：四列要在这一段里依次长出来，
 	// 而不是等到后面的阶段才出现，否则讲「三个草稿」时右边是空的。
 	const b = $derived(Math.max(0, Math.min(1, progress)));
+
 	const ramp = (t: number, span = 0.08) => Math.max(0, Math.min(1, (b - t) / span));
 	/** 这一轮的第一段：四列要逐列长出来，两轮用同一套节奏 */
 	const fresh = $derived(starts.includes(idx));
@@ -167,21 +168,17 @@
 			/>
 			<text x={ICX[i]} y={30} class="col-h" fill={IK[i]}>
 				{i === 0
-					? '① 主模型（深度 0）'
-					: i === 1
-						? '② MTP 模块 1（深度 1）'
-						: i === 2
-							? '③ MTP 模块 2（深度 2）'
-							: '④ MTP 模块 3（深度 3）'}
+					? '① 主模型'
+					: `${['①', '②', '③', '④'][i]} 起草 ${i}（同一个模块）`}
 			</text>
 			<text x={ICX[i]} y={47} class="col-s">
 				{i === 0
 					? `第 ${fwd.n} 次前向：读入「${fwd.input}」，出 h⁰ 与 P⁰`
 					: i === 1
-						? '同一次前向里接着跑：h⁰ + Emb(刚采的 token) → 草稿'
+						? 'h⁰ + Emb(刚采的词) → 第 1 个草稿'
 						: i === 2
-							? '再往下推一格：h¹ + Emb(上一格的草稿) → 更远的草稿'
-							: '最后一格：h² + Emb(上一个草稿) → 第 3 个草稿'}
+							? '把上一步的 h 与草稿喂回去 → 第 2 个草稿'
+							: '同一个模块再跑一次 → 第 3 个草稿'}
 			</text>
 		</g>
 	{/each}
@@ -296,8 +293,8 @@
 			rx="9"
 			class="box-own"
 		/>
-		<text x={ICX[col]} y={R.trm.y + 18} class="bx-t am">TRM{sub(k)}</text>
-		<text x={ICX[col]} y={R.trm.y + 34} class="bx-s">d → d · 这一层只属于这个模块</text>
+		<text x={ICX[col]} y={R.trm.y + 18} class="bx-t am">TRM（1 层）</text>
+		<text x={ICX[col]} y={R.trm.y + 34} class="bx-s">同一组参数 · 连跑复用</text>
 
 		<path d={`M${ICX[col]},${R.mk.y} V${R.trm.y + R.trm.h}`} class="link" marker-end="url(#iAr)" />
 		<rect
@@ -308,7 +305,7 @@
 			rx="9"
 			class="box-own"
 		/>
-		<text x={ICX[col]} y={R.mk.y + 16} class="bx-t am">M{sub(k)} · 2d → d</text>
+		<text x={ICX[col]} y={R.mk.y + 16} class="bx-t am">M · 2d → d</text>
 		<text x={ICX[col]} y={R.mk.y + 30} class="bx-s">投影回模型的宽度</text>
 
 		<path d={`M${ICX[col]},${R.cat.y} V${R.mk.y + R.mk.h}`} class="link" marker-end="url(#iAr)" />
@@ -485,6 +482,7 @@
 			</rect>
 		{/each}
 	</g>
+
 </svg>
 
 <style>

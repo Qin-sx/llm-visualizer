@@ -8,7 +8,8 @@
  * 所有 token 都是人造的示意，只为把「草稿 → 逐个验证 → 截断」讲清楚。
  */
 
-import { VERIFY_WORD } from './flow';
+/** 演示里「被拒的那个草稿」用哪个词 —— 只要和目标分布不同即可 */
+export const VERIFY_WORD = '完成';
 
 /** 前缀（prompt），推理时一次给进去，之后只往后长 */
 export const PROMPT = ['投机', '解码', '让', '大模型', '推理'];
@@ -58,7 +59,7 @@ export const ROUNDS: Round[] = [
 		n: 1,
 		input: '推理',
 		main: '更快',
-		drafts: ['生成', '完成', '结束'],
+		drafts: ['生成', '然后', '结束'],
 		mainAt: ['生成', VERIFY_WORD, '就'],
 		verdicts: ['accept', 'reject', 'reject'],
 		commits: 2
@@ -112,7 +113,7 @@ export const FRAMES: InferFrame[] = [
 		visible: P + 1,
 		ghosts: [
 			{ slot: 7, word: '生成', state: 'pending' },
-			{ slot: 8, word: '完成', state: 'pending' },
+			{ slot: 8, word: '然后', state: 'pending' },
 			{ slot: 9, word: '结束', state: 'pending' }
 		]
 	}, // 1 前向 1：出 1 个 token + 3 个草稿
@@ -120,7 +121,7 @@ export const FRAMES: InferFrame[] = [
 		visible: P + 1,
 		ghosts: [
 			{ slot: 7, word: '生成', state: 'pending' },
-			{ slot: 8, word: '完成', state: 'pending' },
+			{ slot: 8, word: '然后', state: 'pending' },
 			{ slot: 9, word: '结束', state: 'pending' }
 		]
 	}, // 2 target：整条再读一遍，草稿仍是「待验」——这一段只算不比
@@ -128,7 +129,7 @@ export const FRAMES: InferFrame[] = [
 		visible: P + 1,
 		ghosts: [
 			{ slot: 7, word: '生成', state: 'ok' },
-			{ slot: 8, word: '完成', state: 'bad' },
+			{ slot: 8, word: '然后', state: 'bad' },
 			{ slot: 9, word: '结束', state: 'bad' }
 		]
 	}, // 3 verify：拿 target 给的词逐个比 → ✓ ✗（第一个错，后面全作废）
@@ -169,5 +170,12 @@ export function acceptedOf(r: Round): number {
 	return r.verdicts.filter((v) => v === 'accept').length;
 }
 
-/** 下标工具与训练视图共用一份实现（demo.ts），避免两处各写一套映射 */
-export { sub } from './demo';
+const SUBS = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'];
+
+/** 0 → '₀'，12 → '₁₂'（SVG 里懒得开 MathML，直接写 Unicode 下标） */
+export function sub(n: number): string {
+	return String(n)
+		.split('')
+		.map((c) => SUBS[Number(c)] ?? c)
+		.join('');
+}

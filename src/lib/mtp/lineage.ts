@@ -267,7 +267,7 @@ export const RUNGS: Rung[] = [
 		commit: '落地 k 个 + 1 个 bonus',
 		commitSub: '与 EAGLE 同一条验证链',
 		gain: '不额外训 drafter',
-		gainSub: '预训练时顺手长出来',
+		gainSub: '预训练时顺手长出来，不用另训一个模型',
 		note: '草稿能力不再是外挂，而是权重的一部分',
 		tDraft: '1 层 nextn · 共享词表',
 		tOnce: '串行 γ 步',
@@ -647,6 +647,25 @@ export const RUNGS: Rung[] = [
 	}
 ];
 
+/**
+ * 图上用的是缩小的示意数字（词表 8 个词、隐宽 8、rank 3…），
+ * 这里写清楚每一项在真实模型里是多少，免得把示意当成配置。
+ */
+export const REAL: Record<RungId, string> = {
+	eagle: '图里画 4 个草稿、8 个候选词。真实：γ = 4，词表 32k（LLaMA-2 系），d = 4096，起草头 1 层、只训两个投影。',
+	eagle2:
+		'图里画 4 个节点的小树、8 个候选词。真实：树深 6，每步按 top-k 扩展、按预算剪到几十个节点；词表 32k，d = 4096。',
+	mtp: '图里画 2 轮、每轮 3 个草稿、8 个候选词。真实：DeepSeek-V3 只训了 1 个 nextn 模块（1 层），d = 7168，词表 129280；线上按 num-steps 3 连跑 3 次取 3 个草稿。',
+	eagle3:
+		'图里画 4 个草稿、8 个候选词、三层特征。真实：树同 EAGLE-2（深度 6 → 8），多层特征取「浅 / 中 / 深」三层，d = 4096。',
+	llada:
+		'图里画 5 个格子、T = 4 步、8 个候选词。真实：块大小与步数按采样配置取（块更大、步数更多），模型 100B，词表十万级。',
+	dflash:
+		'图里画 5 个槽、8 个候选词。真实：块大小 16（LLaMA-3.1 用 10）、drafter 5 层、d = 4096、词表 32k / 128k。',
+	dspark:
+		'图里画块 5、词表 8、rank 3、隐宽 8，用一条 0.50 的演示线代替预算。真实：块 5（--speculative-dspark-block-size，验窗 = 块 + 1）、词表约 13 万、rank 256、隐宽 5120、drafter 3 层；送验几个不靠阈值 —— 逐位 sigmoid 连乘成存活概率，调度器按存活概率降序取满预算（预算由 SPS 成本表按吞吐最优在线求解），STS 校准与成本表都是离线产物。'
+};
+
 export const RUNGS_BY_ID: Record<RungId, Rung> = Object.fromEntries(
 	RUNGS.map((r) => [r.id, r])
 ) as Record<RungId, Rung>;
@@ -683,7 +702,7 @@ export const SEGS: Record<
 	// 树有 4 个节点，但只有 3 层 —— 按层递交，所以是 3 批
 	eagle2: { d: 4, v: 1, gamma: 4, b: 3, note: '树宽 4，一次验整棵，仍要一层层长' },
 	// 主模型那次前向给的是它自己的词，真正要验的草稿只有 M1、M2 两个
-	mtp: { d: 4, v: 1, gamma: 3, b: 3, note: '每段换一套模型，KV 不能共享' },
+	mtp: { d: 4, v: 1, gamma: 3, b: 3, note: '同一个模块连跑，串行' },
 	eagle3: { d: 4, v: 1, gamma: 4, b: 4, note: '形状与 EAGLE 一样，只是特征更多层' },
 	llada: { d: 6, v: 0, gamma: 4, b: 0, t: true, note: 'T 步去噪，每步都是本体整块算' },
 	dflash: { d: 1, v: 1, gamma: 4, b: 1, note: '一次前向出整块，块内依赖靠扩散隐式补' },
