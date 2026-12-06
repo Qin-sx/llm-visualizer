@@ -22,6 +22,12 @@
 	import FigTimeline from '$lib/engines/figs/FigTimeline.svelte';
 	import FigModes from '$lib/engines/figs/FigModes.svelte';
 	import FigDetail from '$lib/engines/figs/FigDetail.svelte';
+	import FigMilesIntro from '$lib/engines/figs/FigMilesIntro.svelte';
+	import FigMilesLoop from '$lib/engines/figs/FigMilesLoop.svelte';
+	import FigMilesTopo from '$lib/engines/figs/FigMilesTopo.svelte';
+	import FigMilesRollout from '$lib/engines/figs/FigMilesRollout.svelte';
+	import FigMilesGpu from '$lib/engines/figs/FigMilesGpu.svelte';
+	import FigMilesFault from '$lib/engines/figs/FigMilesFault.svelte';
 
 	const poster = ENGINES_POSTER;
 
@@ -35,6 +41,29 @@
 	let sub = $state<Sub | null>(null);
 	let subEl = $state<HTMLElement | null>(null);
 	let cur = $derived(SUBS.find((s) => s.id === sub) ?? null);
+
+	type MSub = 'loop' | 'topo' | 'rollout' | 'gpu' | 'fault';
+
+	const MSUBS: { id: MSub; no: string; name: string; desc: string }[] = [
+		{ id: 'loop', no: 'M-1', name: '一轮里，时间是怎么排的', desc: '串行 / 单步预取 / 完全异步三种 driver' },
+		{ id: 'topo', no: 'M-2', name: '谁在哪、占多少卡', desc: '三列拓扑 + 启动顺序 + 8+8 张卡的算例' },
+		{ id: 'gpu', no: 'M-3', name: '卡怎么分、权重怎么搬', desc: '8 / 16 两个算例，一轮里三条轨道走两趟' },
+		{ id: 'fault', no: 'M-4', name: '一个引擎挂了怎么办', desc: '摘路由 → 重启成新身份 → 等权重 → 接回' },
+		{ id: 'rollout', no: 'M-5', name: '采样段内部怎么并行', desc: '按组提交、按空槽补位、打分与生成串行' },
+	];
+
+	let msub = $state<MSub | null>(null);
+	let msubEl = $state<HTMLElement | null>(null);
+	let mcur = $derived(MSUBS.find((s) => s.id === msub) ?? null);
+
+	async function openM(next: MSub) {
+		const same = msub === next;
+		msub = same ? null : next;
+		if (!same) {
+			await tick();
+			msubEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		}
+	}
 
 	function go(id: string) {
 		document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -78,6 +107,7 @@
 		<button class="j" onclick={() => go('fam-c')}><span class="bb c">C</span>多进程编排</button>
 		<button class="j x" onclick={() => go('sec-align')}>三条时间线对齐</button>
 		<button class="j x" onclick={() => go('sec-cmp')}>对照表</button>
+		<button class="j x" onclick={() => go('sec-mile')}>训练侧（延伸）</button>
 	</nav>
 
 	<!-- 第一层：三族，各自走一遍 -->
@@ -192,6 +222,56 @@
 				{/each}
 			</tbody>
 		</table>
+	</section>
+
+	<!-- 延伸：训练侧。三个引擎在真实系统里是被一个训练循环推着跑的 -->
+	<section class="fam m" id="sec-mile">
+		<div class="fam-head">
+			<span class="letter m">M</span>
+			<div>
+				<h3>延伸 · 训练侧：强化学习怎么用 A</h3>
+				<p>
+					上面三个都是推理引擎，但强化学习后训练只用到其中一个：<strong>rollout 采样走 SGLang（A）</strong>，
+					训练走 Megatron / FSDP 这类训练后端。B（扩散）和 C（多进程编排）都不在这条链上——
+					这一节是 A 在真实系统里的用法，不是第四个引擎。
+				</p>
+			</div>
+		</div>
+		<FigMilesIntro />
+
+		<div class="tabs m" role="group" aria-label="训练侧的分图">
+			{#each MSUBS as s (s.id)}
+				<button class:on={msub === s.id} aria-pressed={msub === s.id} onclick={() => openM(s.id)}>
+					<span class="no">{s.no}</span>{s.name}
+				</button>
+			{/each}
+			{#if msub}
+				<button class="close" onclick={() => (msub = null)}>收起</button>
+			{/if}
+		</div>
+
+		<div bind:this={msubEl}>
+			{#key msub}
+				{#if mcur}
+					<div class="sub m" in:fly={{ y: 10, duration: 220 }}>
+						<p class="sub-tag">
+							<span class="chip m">{mcur.no}</span>{mcur.name}<span class="dot">·</span>{mcur.desc}
+						</p>
+						{#if mcur.id === 'loop'}
+							<FigMilesLoop />
+						{:else if mcur.id === 'topo'}
+							<FigMilesTopo />
+						{:else if mcur.id === 'rollout'}
+							<FigMilesRollout />
+						{:else if mcur.id === 'gpu'}
+							<FigMilesGpu />
+						{:else}
+							<FigMilesFault />
+						{/if}
+					</div>
+				{/if}
+			{/key}
+		</div>
 	</section>
 </main>
 
@@ -350,6 +430,12 @@
 	.fam.c::before {
 		background: #d28c97;
 	}
+	.fam.m::before {
+		background: #79b565;
+	}
+	.fam.m {
+		margin-top: 0.6rem;
+	}
 	.fam-head {
 		display: flex;
 		align-items: flex-start;
@@ -386,6 +472,9 @@
 	}
 	.letter.c {
 		background: #d28c97;
+	}
+	.letter.m {
+		background: #79b565;
 	}
 
 	/* C 族的分图入口：默认收起，点开才占版面 */
@@ -450,6 +539,15 @@
 	.sub-tag .dot {
 		color: #cbd5e1;
 	}
+	.tabs.m button.on {
+		border-color: #79b565;
+	}
+	.tabs.m .no {
+		color: #5e9426;
+	}
+	.sub.m {
+		border-left-color: #c9e0bd;
+	}
 	.chip {
 		display: inline-grid;
 		place-items: center;
@@ -459,6 +557,9 @@
 		font-weight: 700;
 		color: #ffffff;
 		background: #d28c97;
+	}
+	.chip.m {
+		background: #79b565;
 	}
 
 	.cmp {
