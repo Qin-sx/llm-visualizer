@@ -17,6 +17,12 @@
 	import { ENGINES_POSTER } from '$lib/arch/posters/engines';
 	import { ENGINE_COMPARE } from '$lib/engines/registry';
 	import FigCore from '$lib/engines/figs/FigCore.svelte';
+	import FigKvMap from '$lib/engines/figs/FigKvMap.svelte';
+	import FigKvTree from '$lib/engines/figs/FigKvTree.svelte';
+	import FigHiCache from '$lib/engines/figs/FigHiCache.svelte';
+	import FigHiCacheExtra from '$lib/engines/figs/FigHiCacheExtra.svelte';
+	import FigHisparse from '$lib/engines/figs/FigHisparse.svelte';
+	import FigDiffStep from '$lib/engines/figs/FigDiffStep.svelte';
 	import FigDiff from '$lib/engines/figs/FigDiff.svelte';
 	import FigOmni from '$lib/engines/figs/FigOmni.svelte';
 	import FigTimeline from '$lib/engines/figs/FigTimeline.svelte';
@@ -43,6 +49,43 @@
 	let cur = $derived(SUBS.find((s) => s.id === sub) ?? null);
 
 	type MSub = 'loop' | 'topo' | 'rollout' | 'gpu' | 'fault';
+
+	/** A 族的分图：主链路之外，只有「KV 存在哪」这一件值得单独画 */
+	const ASUBS: { id: 'kv' | 'tree' | 'hicache' | 'hisparse'; no: string; name: string; desc: string }[] = [
+		{ id: 'kv', no: 'A-1', name: 'KV 内存的一生', desc: '开池 → 发号 → 写表 → 释放 → 复用，八步走完' },
+		{ id: 'tree', no: 'A-2', name: '前缀树：命中与按页驱逐', desc: '整页命中就借，不够用整页还' },
+		{ id: 'hicache', no: 'A-3', name: 'HiCache：三级缓存与回填', desc: '复用够两次才备份 · 备份到齐即写盘' },
+		{ id: 'hisparse', no: 'A-4', name: 'HiSparse：设备只留 top-k', desc: '主机放全量，换出不写回' }
+	];
+
+	let asub = $state<'kv' | 'tree' | 'hicache' | 'hisparse' | null>(null);
+	let asubEl = $state<HTMLElement | null>(null);
+
+	async function openA(next: 'kv' | 'tree' | 'hicache' | 'hisparse') {
+		const same = asub === next;
+		asub = same ? null : next;
+		if (!same) {
+			await tick();
+			asubEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		}
+	}
+
+	/** B 族的分图：主链路之外的「阶梯」和「一步内部」 */
+	const BSUBS: { id: 'step'; no: string; name: string; desc: string }[] = [
+		{ id: 'step', no: 'B-1', name: '噪声阶梯 + 每一步改什么', desc: 'T 档往下走，每档只挪一小步' }
+	];
+
+	let bsub = $state<'step' | null>(null);
+	let bsubEl = $state<HTMLElement | null>(null);
+
+	async function openB(next: 'step') {
+		const same = bsub === next;
+		bsub = same ? null : next;
+		if (!same) {
+			await tick();
+			bsubEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		}
+	}
 
 	const MSUBS: { id: MSub; no: string; name: string; desc: string }[] = [
 		{ id: 'loop', no: 'M-1', name: '一轮里，时间是怎么排的', desc: '串行 / 单步预取 / 完全异步三种 driver' },
@@ -114,7 +157,7 @@
 	<section class="flows">
 		<div class="flows-head">
 			<h2>分族看：每一族各自走一遍</h2>
-			<p>A、B 各一张图就够；C 的流程长得多，所以只常驻一张总图，两张分图点开再看。</p>
+			<p>A 一张主流程，另有四张「KV 内存的一生」「前缀树：命中与按页驱逐」「HiCache」「HiSparse」点开看；B 一张主流程 + 一张「噪声阶梯」点开看；C 的流程长得多，所以只常驻一张总图，两张分图点开再看。</p>
 		</div>
 
 		<!-- A 族 -->
@@ -127,6 +170,41 @@
 				</div>
 			</div>
 			<FigCore />
+
+			<div class="tabs a" role="group" aria-label="A 族的分图">
+				{#each ASUBS as s (s.id)}
+					<button class:on={asub === s.id} aria-pressed={asub === s.id} onclick={() => openA(s.id)}>
+						<span class="no">{s.no}</span>{s.name}
+					</button>
+				{/each}
+				{#if asub}
+					<button class="close" onclick={() => (asub = null)}>收起</button>
+				{/if}
+			</div>
+
+			<div bind:this={asubEl}>
+				{#key asub}
+					{#if asub}
+						<div class="sub a" in:fly={{ y: 10, duration: 220 }}>
+							<p class="sub-tag">
+								<span class="chip a">{ASUBS.find((s) => s.id === asub)?.no}</span>{ASUBS.find(
+									(s) => s.id === asub
+								)?.name}<span class="dot">·</span>{ASUBS.find((s) => s.id === asub)?.desc}
+							</p>
+							{#if asub === 'kv'}
+								<FigKvMap />
+							{:else if asub === 'tree'}
+								<FigKvTree />
+							{:else if asub === 'hicache'}
+								<FigHiCache />
+								<FigHiCacheExtra />
+							{:else}
+								<FigHisparse />
+							{/if}
+						</div>
+					{/if}
+				{/key}
+			</div>
 		</div>
 
 		<!-- B 族 -->
@@ -139,6 +217,30 @@
 				</div>
 			</div>
 			<FigDiff />
+
+			<div class="tabs b" role="group" aria-label="B 族的分图">
+				{#each BSUBS as s (s.id)}
+					<button class:on={bsub === s.id} aria-pressed={bsub === s.id} onclick={() => openB(s.id)}>
+						<span class="no">{s.no}</span>{s.name}
+					</button>
+				{/each}
+				{#if bsub}
+					<button class="close" onclick={() => (bsub = null)}>收起</button>
+				{/if}
+			</div>
+
+			<div bind:this={bsubEl}>
+				{#key bsub}
+					{#if bsub}
+						<div class="sub b" in:fly={{ y: 10, duration: 220 }}>
+							<p class="sub-tag">
+								<span class="chip b">B-1</span>噪声阶梯 + 每一步改什么<span class="dot">·</span>{BSUBS[0].desc}
+							</p>
+							<FigDiffStep />
+						</div>
+					{/if}
+				{/key}
+			</div>
 		</div>
 
 		<!-- C 族：总 + 分 -->
@@ -544,6 +646,30 @@
 	}
 	.tabs.m .no {
 		color: #5e9426;
+	}
+	.tabs.a button.on {
+		border-color: #6d94cc;
+	}
+	.tabs.a .no {
+		color: #4f7bb5;
+	}
+	.sub.a {
+		border-left-color: #c3d5ee;
+	}
+	.tabs.b button.on {
+		border-color: #e09a3e;
+	}
+	.tabs.b .no {
+		color: #b8761f;
+	}
+	.sub.b {
+		border-left-color: #f0d3ad;
+	}
+	.chip.b {
+		background: #e09a3e;
+	}
+	.chip.a {
+		background: #6d94cc;
 	}
 	.sub.m {
 		border-left-color: #c9e0bd;

@@ -42,7 +42,7 @@
 	/** paged KV：12 个固定大小的块，#2 #3 是两个请求共用的前缀 */
 	const blocks = Array.from({ length: 12 }, (_, i) => i);
 	const bkX = (i: number) => 672 + (i % 6) * 60;
-	const bkY = (i: number) => 208 + Math.floor(i / 6) * 38;
+	const bkY = (i: number) => 268 + Math.floor(i / 6) * 38;
 </script>
 
 <figure class="fig">
@@ -144,6 +144,15 @@
 		<text x="664" y="184" dominant-baseline="middle" font-size="12.5" font-weight="700"
 			>paged KV：块按需分配，前缀可共享</text
 		>
+
+		<!-- ④b 发号的人：分配器 -->
+		<rect x="664" y="196" width="376" height="52" rx="8" fill="#f8fafc" stroke="#e2e8f0" />
+		<text x="676" y="212" font-size="9.6" font-weight="700" fill="#334155"
+			>TokenToKVPoolAllocator</text
+		>
+		<text x="676" y="227" font-size="8.2" fill={DIM}>不持显存，只维护 free_pages：alloc(n) 切一段，发块号</text>
+		<text x="676" y="241" font-size="8.2" fill={DIM}>请求结束 free(整段) 还回；0 号永远不发（写 padding）</text>
+		<line x1="852" y1="250" x2="852" y2="264" stroke={FLOW} stroke-width="1.5" marker-end="url(#core-flow)" />
 		{#each blocks as b (b)}
 			{@const shared = b === 2 || b === 3}
 			{@const used = b >= 2 && b <= 9}
@@ -167,10 +176,9 @@
 				fill={DIM}>#{b}</text
 			>
 		{/each}
-		<text x="664" y="296" font-size="10.5" fill={DIM}>橙色两块 = 两个请求共用的前缀，命中就不用重算。</text>
-		<text x="664" y="320" font-size="10.5" fill="#334155">请求 A → #2 #3 #4 #5</text>
-		<text x="664" y="338" font-size="10.5" fill="#334155">请求 B → #2 #3 #6 #7</text>
-		<text x="664" y="362" font-size="10" fill={DIM}>块大小固定；请求结束就把块还回池子，下一个请求接着用。</text>
+		<text x="664" y="352" font-size="10.5" fill={DIM}>橙色两块 = 两个请求共用的前缀，命中就不用重算。</text>
+		<text x="664" y="370" font-size="10.5" fill="#334155">请求 A → #2 #3 #4 #5</text>
+		<text x="664" y="386" font-size="10.5" fill="#334155">请求 B → #2 #3 #6 #7</text>
 
 		<!-- ⑤ 三句结论 -->
 		<text x="24" y="436" font-size="11.5" fill={LOOP}>延迟 = 首 token 时间 + N × 每 token 时间。N 由生成长度决定，不由模型结构决定。</text>
