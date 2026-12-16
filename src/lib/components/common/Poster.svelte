@@ -136,13 +136,31 @@
 
 	onMount(() => {
 		if (!host) return;
-		const ro = new ResizeObserver(() => {
-			if (!host) return;
+		const el = host;
+		// 量**父容器**（.wrap）的宽度而不是滚动容器自己的 clientWidth：
+		// 滚动条在 .poster 内部，出现/消失只会改变 .poster 的 clientWidth，不会改变 .wrap 的宽度。
+		// 这样哪怕 .poster 将来冒出滚动条，也不会反过来改变 scale（反馈环）。
+		const box = el.parentElement ?? el;
+		let lastW = -1;
+		const measure = () => {
+			// 用带小数的真实宽度再向下取整：保证「画布宽 × scale」严格 ≤ 容器可用宽。
+			// 直接 host.clientWidth（四舍五入成整数）在 1167.6 这种宽度下会得到 1168，
+			// 算出来的画布比容器多 0.4px → 可能触发横向滚动条 → 容器变窄 → 再缩放 → 滚动条消失……
+			// 在某些浏览器里就是「总图一直在放大缩小」。宽度没变就不写 scale，彻底断掉反馈环。
+			const w = Math.floor(box.getBoundingClientRect().width);
+			if (w === lastW) return;
+			lastW = w;
 			// 小于 0.55 就不再缩了：再小字就看不清，宁可让容器横向滚动
-			scale = Math.min(1, Math.max(0.55, host.clientWidth / spec.width));
-		});
-		ro.observe(host);
-		return () => ro.disconnect();
+			scale = Math.min(1, Math.max(0.55, w / spec.width));
+		};
+		measure();
+		const ro = new ResizeObserver(measure);
+		ro.observe(box);
+		window.addEventListener('resize', measure);
+		return () => {
+			ro.disconnect();
+			window.removeEventListener('resize', measure);
+		};
 	});
 
 	/**
@@ -430,6 +448,8 @@
 		position: relative;
 		width: 100%;
 		overflow-x: auto;
+		/* 非取景框模式不需要纵向滚动：显式 hidden，避免高度刚好时冒出纵向滚动条 */
+		overflow-y: hidden;
 	}
 	.poster.capped {
 		overflow-y: auto;

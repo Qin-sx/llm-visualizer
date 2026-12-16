@@ -1,8 +1,9 @@
 # LLM Visualizer
 
 可插拔地拆解大模型的**注意力**与 **MoE** 内部机制 —— 按代表模型（DeepSeek R1 / V4-Flash /
-GLM-5.3-Flash / Qwen3.8）的结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看。另有五条平行的线：
-**扩散模型 / 内核机制（FlashAttention 与执行调度）/ 并行机制（TP 切分）/ 硬件机制 / 投机解码**。
+GLM-5.3-Flash / Qwen3.8）的结构等比缩小，用逐步骤动画把每一步的矩阵运算演给你看。另有六条平行的线：
+**扩散模型 / 内核机制（FlashAttention 与执行调度）/ 并行机制（TP 切分）/ 硬件机制 / 投机解码 /
+Agent **。
 
 > 讲的是**机制**，不是知识：维度按所选模型的结构等比缩小，权重是固定 seed 的随机值。
 
@@ -48,6 +49,10 @@ GLM-5.3-Flash / Qwen3.8）的结构等比缩小，用逐步骤动画把每一步
   online softmax、mask 的两种粒度（整块 skip vs 元素级 mask）与 HBM 访问量账本。
   顶部是 KV / Q / 阶段三条循环进度，每个阶段有自己的微动画
   （矩阵乘 / 掩码 / 求行最大值 / S−m̃→exp 链 / 逐列行和 ℓ̃ / P̃V 乘法 / 逐行缩放 + 相加 / 整块跳过 / 归一化）。
+- **Agent 页内选择**：顶部只有一个 Agent 页签；进入 `/rsi/` 或 `/kda/` 后，页面顶部两张卡（InferRSI / KDA）切换，当前页用靛蓝描边。
+- **InferRSI（`/rsi/`）**：七段总图 + 六张可步进图（流程骨架 / 一轮内部 / 怎么判通过 / 留下什么 / 基准会变 / 知识从哪来）。
+- **KDA（`/kda/`）**：NVIDIA Kernel Design Agents 的九步循环总图 + 五张可步进图（九步循环 / 任务契约 / 记录与晋升 / 导出内核 / 知识从哪来）；wishlist 只作社区需求入口说明。
+- 两页默认只显示总图，点图或按钮展开；图内模块可点跳步。
 
 ### V4 的三档混合注意力
 
@@ -114,7 +119,7 @@ src/lib/
   flows/       流程：llm（Embedding → Attention → FFN/MoE → LM Head）
   kernels/     内核机制：flash.ts（分块数学）+ program.ts（循环 / 游标 / 播放器）
   model/       参考模型：代表模型配置、随机权重、前向
-  arch/        海报：posters/{llm,diffusion,sd15}.ts + 布局 / 连线 / 主题
+  arch/        海报：posters/{llm,diffusion,sd15,engines,rsi,kda}.ts + 布局 / 连线 / 主题
   components/  渲染层，按顶层板块分目录：
                common/         共用件：导航、播放器、步骤面板、海报、矩阵排版、Dataflow
                common/views/   11 种张量视图（矩阵乘 / 掩码 / 拼接 / 变换 / 查表 / 缓存 …）
@@ -122,8 +127,10 @@ src/lib/
                parallel/       并行机制：TP 切分画布、all-reduce、rank 泳道
                hardware/       硬件机制：芯片解剖、规格表、图集
                speculative/    投机解码：一页只讲谱系 —— 七站对照（时间轨 + 起草/验证两张注意力矩阵）
+  rsi/         InferRSI：palette（取色）+ figs/（六张手摆 SVG：流程骨架 / 一轮内部 / 判通过 / 留痕 / 漂移 / 知识从哪来）
+  kda/         KDA：figs/（五张手摆 SVG：九步循环 / 任务契约 / 证据与晋升 / 导出内核 / 知识从哪来）
   overlays/    并行 / 量化标注（只留接口，尚未实现）
-src/routes/    主页面（模型机制）+ diffusion / kernel / parallel / hardware / speculative / licenses
+src/routes/    主页面（模型机制）+ diffusion / kernel / parallel / hardware / speculative / rsi / kda / licenses
 scripts/verify.ts   端到端校验
 ```
 

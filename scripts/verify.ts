@@ -44,6 +44,8 @@ import { buildLlmPoster } from '../src/lib/arch/posters/llm';
 import { buildParallelPoster } from '../src/lib/arch/posters/parallel';
 import { buildCpPoster } from '../src/lib/arch/posters/cp';
 import { ENGINES_POSTER } from '../src/lib/arch/posters/engines';
+import { RSI_POSTER } from '../src/lib/arch/posters/rsi';
+import { KDA_POSTER } from '../src/lib/arch/posters/kda';
 import {
 	animationUnits,
 	progressOf,
@@ -6374,6 +6376,197 @@ console.log('\n[投机解码：推理演示数据]');
 		assert(onEdge(pts[0]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的起点接在框边`);
 		assert(onEdge(pts[pts.length - 1]), `${tag}：连线 ${e.from ?? ''}→${e.to ?? ''} 的终点接在框边`);
 	}
+}
+
+// ── InferRSI 板块：一张 poster（七段主干 + 三块放大镜 + 一条知识带）────────
+//
+// 这张图的骨架是"等宽的七张卡"，所以最容易出的错和引擎卡一样：卡片捅出面板、
+// 底带里的卡片压到面板标题、文字撑破框。五段手摆 SVG（`src/lib/rsi/figs/`）不在断言里。
+{
+	const tag = 'InferRSI';
+	const spec = RSI_POSTER;
+	const nodes = allNodes(spec);
+
+	// 1) id 唯一
+	const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+	assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+
+	// 2) 七段主干：等宽、等高、同顶边、等距 —— 靠的就是"一条直线走到底"
+	const chain = ['s0', 's1', 's2', 's3', 's4', 's5', 's6'].map((id) => spec.nodes.find((n) => n.id === id));
+	assert(chain.every(Boolean), `${tag}：主干七段齐全`);
+	const first = chain[0]!;
+	assert(
+		chain.every((n) => n!.w === first.w && n!.h === first.h && n!.y === first.y),
+		`${tag}：七段同宽 ${first.w} 同高 ${first.h} 同顶边 ${first.y}`
+	);
+	for (let i = 1; i < chain.length; i++)
+		assert(chain[i]!.x - chain[i - 1]!.x === first.w + 12, `${tag}：第 ${i} 段与上一段间距为 ${first.w + 12}px`);
+
+	// 3) 全部在画布内
+	assert(
+		nodes.every((n) => n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height),
+		`${tag}：所有框都在画布内`
+	);
+	assert(
+		spec.panels.every((p) => p.x >= 0 && p.y >= 0 && p.x + p.w <= spec.width && p.y + p.h <= spec.height),
+		`${tag}：所有面板都在画布内`
+	);
+
+	// 4) 放大镜里的卡片：在标题下方、不出边界、互不重叠
+	for (const p of spec.panels) {
+		for (let i = 0; i < p.cards.length; i++)
+			for (let j = i + 1; j < p.cards.length; j++)
+				assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：面板 ${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+		assert(p.cards.every((c) => c.y >= p.y + 44), `${tag}：面板 ${p.id} 的卡片都在标题下方`);
+		assert(
+			p.cards.every((c) => c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16),
+			`${tag}：面板 ${p.id} 的卡片不出左右边界`
+		);
+		assert(p.cards.every((c) => c.y + c.h <= p.y + p.h - 20), `${tag}：面板 ${p.id} 的卡片不出底边`);
+	}
+	for (let i = 0; i < spec.panels.length; i++)
+		for (let j = i + 1; j < spec.panels.length; j++)
+			assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+
+	// 5) 虚线框（× N 轮）必须罩住「诊断 + 搜索」两段，不能压到别的段
+	const g = spec.groups[0];
+	assert(g.x <= spec.nodes[3].x && g.x + g.w >= spec.nodes[4].x + spec.nodes[4].w, `${tag}：轮次虚线框罩住诊断与搜索`);
+	assert(g.y + g.h > spec.nodes[4].y + spec.nodes[4].h, `${tag}：轮次虚线框圈住主干卡的下沿`);
+
+	// 6) 文字放得下（中文按 1em 估宽）
+	const tooWide = [
+		...spec.nodes.map((n) => ({ id: n.id, w: n.w, fs: n.fontSize ?? 15.5, t: n.title })),
+		...spec.panels.flatMap((p) => p.cards.map((k) => ({ id: k.id, w: k.w, fs: k.fontSize ?? 10.5, t: k.title })))
+	].filter((x) => textWidth(x.t, x.fs) > x.w - 16);
+	assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.map((x) => x.id).join(', ') + '）' : ''}`);
+
+	// 6.5) 面板标题（含归属括注）也放得下，别挤出面板右边界
+	const panelTitleWide = spec.panels.filter((p) => textWidth(p.title, 14.5) > p.w - 36);
+	assert(
+		panelTitleWide.length === 0,
+		`${tag}：面板标题放得下${panelTitleWide.length ? '（溢出：' + panelTitleWide.map((p) => p.id).join(', ') + '）' : ''}`
+	);
+
+	// 6.6) 每块放大镜的标题都带上了「属于主干哪一段」的括注（分框要标注属于哪个流程）
+	for (const p of spec.panels)
+		assert(/（[^）]*[①-⑦][^）]*）/.test(p.title), `${tag}：面板 ${p.id} 标题标了归属`);
+
+	// 6.7) 知识面板：五张卡串起「来源 → 条目 → 冻结语料 → 检索排序 → 候选自写」
+	const kp = spec.panels.find((p) => p.id === 'p-knowledge');
+	assert(!!kp, `${tag}：有知识面板 p-knowledge`);
+	assert(
+		kp!.cards.map((c) => c.id).join(',') === 'k0,k1,k2,k3,k4',
+		`${tag}：知识面板是 来源→条目→冻结语料→检索排序→候选自写 五张卡`
+	);
+	assert(
+		kp!.cards.every((c) => c.drill === 'knowledge'),
+		`${tag}：知识面板的卡片都下钻到 knowledge 一节`
+	);
+	assert(!!kp!.drill && kp!.drill === 'knowledge', `${tag}：知识面板标题也下钻到 knowledge`);
+
+	// 7) 主干六条连线：从第 i 段右边出来、进第 i+1 段左边
+	for (let i = 0; i < 6; i++) {
+		assert(spec.edges.some((e) => e.from === `s${i}` && e.to === `s${i + 1}`), `${tag}：主干 s${i} → s${i + 1} 有连线`);
+	}
+}
+
+// ── KDA 板块：九步主干 + 三块放大镜 + 一条知识来源带（NVlabs/kda 的 Minimal Loop）──
+{
+	const tag = 'KDA';
+	const spec = KDA_POSTER;
+	const nodes = allNodes(spec);
+
+	// 1) id 唯一
+	const dupId = nodes.map((n) => n.id).filter((id, i, a) => a.indexOf(id) !== i);
+	assert(dupId.length === 0, `${tag}：节点 id 唯一${dupId.length ? '（重复：' + dupId.join(', ') + '）' : ''}`);
+
+	// 2) 九步主干：等宽、等高、同顶边、等距
+	const chain = ['s0', 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((id) => spec.nodes.find((n) => n.id === id));
+	assert(chain.every(Boolean), `${tag}：主干九步齐全`);
+	const first = chain[0]!;
+	assert(
+		chain.every((n) => n!.w === first.w && n!.h === first.h && n!.y === first.y),
+		`${tag}：九步同宽 ${first.w} 同高 ${first.h} 同顶边 ${first.y}`
+	);
+	for (let i = 1; i < chain.length; i++)
+		assert(chain[i]!.x - chain[i - 1]!.x === first.w + 10, `${tag}：第 ${i} 步与上一步间距为 ${first.w + 10}px`);
+
+	// 3) 全部在画布内
+	assert(
+		nodes.every((n) => n.x >= 0 && n.y >= 0 && n.x + n.w <= spec.width && n.y + n.h <= spec.height),
+		`${tag}：所有框都在画布内`
+	);
+	assert(
+		spec.panels.every((p) => p.x >= 0 && p.y >= 0 && p.x + p.w <= spec.width && p.y + p.h <= spec.height),
+		`${tag}：所有面板都在画布内`
+	);
+
+	// 4) 放大镜里的卡片：在标题下方、不出边界、互不重叠
+	for (const p of spec.panels) {
+		for (let i = 0; i < p.cards.length; i++)
+			for (let j = i + 1; j < p.cards.length; j++)
+				assert(!overlaps(p.cards[i], p.cards[j], 0), `${tag}：面板 ${p.id} 内 ${p.cards[i].id} 与 ${p.cards[j].id} 不重叠`);
+		assert(p.cards.every((c) => c.y >= p.y + 44), `${tag}：面板 ${p.id} 的卡片都在标题下方`);
+		assert(
+			p.cards.every((c) => c.x >= p.x + 16 && c.x + c.w <= p.x + p.w - 16),
+			`${tag}：面板 ${p.id} 的卡片不出左右边界`
+		);
+		assert(p.cards.every((c) => c.y + c.h <= p.y + p.h - 20), `${tag}：面板 ${p.id} 的卡片不出底边`);
+	}
+	for (let i = 0; i < spec.panels.length; i++)
+		for (let j = i + 1; j < spec.panels.length; j++)
+			assert(!overlaps(spec.panels[i], spec.panels[j], 0), `${tag}：面板 ${spec.panels[i].id} 与 ${spec.panels[j].id} 不重叠`);
+
+	// 5) 文字放得下（中文按 1em 估宽）
+	const tooWide = [
+		...spec.nodes.map((n) => ({ id: n.id, w: n.w, fs: n.fontSize ?? 15.5, t: n.title })),
+		...spec.panels.flatMap((p) => p.cards.map((k) => ({ id: k.id, w: k.w, fs: k.fontSize ?? 10.5, t: k.title })))
+	].filter((x) => textWidth(x.t, x.fs) > x.w - 16);
+	assert(tooWide.length === 0, `${tag}：文字都放得下${tooWide.length ? '（溢出：' + tooWide.map((x) => x.id).join(', ') + '）' : ''}`);
+
+	// 5.5) 面板标题放得下，别挤出面板右边界
+	const panelTitleWide = spec.panels.filter((p) => textWidth(p.title, 14.5) > p.w - 36);
+	assert(
+		panelTitleWide.length === 0,
+		`${tag}：面板标题放得下${panelTitleWide.length ? '（溢出：' + panelTitleWide.map((p) => p.id).join(', ') + '）' : ''}`
+	);
+
+	// 5.6) 每块面板标题都标注了属于主干哪一步
+	for (const p of spec.panels)
+		assert(/（[^）]*[①-⑨][^）]*）/.test(p.title), `${tag}：面板 ${p.id} 标题标了归属`);
+
+	// 6) 主干八条连线 + 一条 revise 回边
+	for (let i = 0; i < 8; i++)
+		assert(spec.edges.some((e) => e.from === `s${i}` && e.to === `s${i + 1}`), `${tag}：主干 s${i} → s${i + 1} 有连线`);
+	assert(
+		spec.edges.some((e) => e.tone === 'loop' && e.dashed && `${e.dim ?? ''}`.includes('revise')),
+		`${tag}：有一条 revise 回边`
+	);
+
+	// 6.5) wishlist 只保留一句话入口：总图不再有公开请求四步，也不再有 kda-request 下钻
+	const outer = spec.nodes.filter((n) => /^o\d+$/.test(n.id) || n.drill === 'kda-request');
+	assert(outer.length === 0, `${tag}：总图已删除公开请求四步卡片与 kda-request 下钻`);
+	assert(
+		!!spec.subtitle && spec.subtitle.includes('wishlist') && spec.subtitle.includes('KDA 从中选任务'),
+		`${tag}：wishlist 只在副标题保留一句入口说明`
+	);
+	assert(first.y <= 100, `${tag}：九步主干上移（顶边 ${first.y}），不留下公开请求四步的空位`);
+
+	// 7) drill 值都在页面提供的五张分步图里面
+	const drills = new Set(['kda-flow', 'kda-contract', 'kda-proof', 'kda-export', 'kda-knowledge']);
+	const badDrills = [
+		...spec.nodes.filter((n) => n.drill && !drills.has(n.drill)).map((n) => n.id),
+		...spec.panels.filter((p) => p.drill && !drills.has(p.drill)).map((p) => p.id)
+	];
+	assert(badDrills.length === 0, `${tag}：drill 都指向五张 KDA 分步图${badDrills.length ? '（未知：' + badDrills.join(', ') + '）' : ''}`);
+
+	// 8) 知识来源带：四类来源都 drill 到 kda-knowledge
+	const knowledgePanel = spec.panels.find((p) => p.id === 'p-knowledge');
+	assert(knowledgePanel, `${tag}：有知识来源面板 p-knowledge`);
+	assert(
+		knowledgePanel!.cards.length === 4 && knowledgePanel!.cards.every((c) => c.drill === 'kda-knowledge'),
+		`${tag}：知识来源面板四张卡都 drill 到 kda-knowledge`
+	);
 }
 
 console.log('\n全部检查通过 ✓\n');
